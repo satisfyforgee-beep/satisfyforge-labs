@@ -101,7 +101,15 @@ cannot be promoted to order authorization.
 ```bash
 python3 trading-lab/alpaca_inventory_probe.py
 python3 trading-lab/alpaca_inventory_probe.py --network --keychain
+python3 trading-lab/alpaca_inventory_probe.py --network --keychain \
+  --journal /private/path/alpaca-inventory-sanitized.jsonl
 ```
+
+`--journal` is optional and never stores raw provider bodies. It validates the
+exact sanitized report schema, locks the local JSONL file, forces mode `0600`,
+rejects symlinks or malformed prior rows, computes a stable SHA-256 observation
+ID, and skips duplicates durably. The parent directory must already exist. No
+scheduler, upload, alert, order, or account mutation is added.
 
 ## Important boundaries and roadmap
 

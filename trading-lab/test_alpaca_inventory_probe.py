@@ -1,12 +1,17 @@
 import io
 import json
 import os
+import stat
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 from unittest import mock
 
-from alpaca_inventory_probe import check_alpaca_inventory
+from alpaca_inventory_probe import (
+    append_sanitized_observation,
+    check_alpaca_inventory,
+)
 
 
 class AlpacaInventoryProbeTests(unittest.TestCase):
@@ -199,6 +204,48 @@ class AlpacaInventoryProbeTests(unittest.TestCase):
         self.assertNotIn("private provider message", printed)
         self.assertNotIn("private response body", printed)
         self.assertNotIn("private-key", printed)
+
+    def test_sanitized_journal_is_private_durable_and_deduplicated(self):
+        report = check_alpaca_inventory(network=False)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            first = append_sanitized_observation(report, journal)
+            second = append_sanitized_observation(report, journal)
+            self.assertEqual(first["status"], "APPENDED")
+            self.assertEqual(second["status"], "DUPLICATE_NOT_APPENDED")
+            self.assertEqual(first["observation_id"], second["observation_id"])
+            self.assertFalse(first["raw_provider_data_persisted"])
+            self.assertEqual(stat.S_IMODE(os.stat(journal).st_mode), 0o600)
+            with open(journal, encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["report"], report)
+
+    def test_journal_rejects_unsafe_reports_symlinks_and_malformed_history(self):
+        report = check_alpaca_inventory(network=False)
+        unsafe = {**report, "broker_order_submission_enabled": True}
+        injected = {**report, "account_id": "private"}
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            with self.assertRaises(ValueError):
+                append_sanitized_observation(unsafe, journal)
+            with self.assertRaises(ValueError):
+                append_sanitized_observation(injected, journal)
+
+            target = os.path.join(directory, "target.jsonl")
+            link = os.path.join(directory, "link.jsonl")
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("")
+            os.symlink(target, link)
+            with self.assertRaises(ValueError):
+                append_sanitized_observation(report, link)
+
+            with open(journal, "w", encoding="utf-8") as handle:
+                handle.write("not-json\n")
+            with self.assertRaises(ValueError):
+                append_sanitized_observation(report, journal)
+            with open(journal, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "not-json\n")
 
 
 if __name__ == "__main__":
