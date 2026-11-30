@@ -10,6 +10,7 @@ from unittest import mock
 
 from alpaca_inventory_probe import (
     append_sanitized_observation,
+    audit_sanitized_journal,
     check_alpaca_inventory,
 )
 
@@ -246,6 +247,88 @@ class AlpacaInventoryProbeTests(unittest.TestCase):
                 append_sanitized_observation(report, journal)
             with open(journal, encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), "not-json\n")
+
+    def test_journal_audit_distinguishes_fresh_stale_and_unfenced(self):
+        fresh = {
+            **check_alpaca_inventory(network=False),
+            "network_attempted": True,
+            "inventory_status": "FENCED",
+            "cash_only_eligibility": "REVIEW_REQUIRED",
+            "position_count": 0,
+            "open_order_count": 0,
+            "captured_at": self.START.isoformat(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            append_sanitized_observation(fresh, journal)
+            current = audit_sanitized_journal(
+                journal,
+                observed_at=self.START + timedelta(minutes=10),
+                max_age=timedelta(minutes=30),
+            )
+            stale = audit_sanitized_journal(
+                journal,
+                observed_at=self.START + timedelta(hours=1),
+                max_age=timedelta(minutes=30),
+            )
+            self.assertEqual(current["status"], "FRESH_FENCED")
+            self.assertEqual(stale["status"], "STALE_FENCED")
+            self.assertFalse(current["broker_order_submission_enabled"])
+
+            failure = check_alpaca_inventory(network=False)
+            append_sanitized_observation(failure, journal)
+            latest = audit_sanitized_journal(
+                journal,
+                observed_at=self.START + timedelta(minutes=11),
+                max_age=timedelta(minutes=30),
+            )
+            self.assertEqual(latest["status"], "LATEST_NOT_FENCED")
+            self.assertEqual(latest["latest_inventory_status"], "NOT_ATTEMPTED")
+
+    def test_journal_audit_rejects_tampering_permissions_and_time_regression(self):
+        def report(at):
+            return {
+                **check_alpaca_inventory(network=False),
+                "network_attempted": True,
+                "inventory_status": "FENCED",
+                "cash_only_eligibility": "REVIEW_REQUIRED",
+                "position_count": 0,
+                "open_order_count": 0,
+                "captured_at": at.isoformat(),
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            append_sanitized_observation(report(self.START), journal)
+            os.chmod(journal, 0o644)
+            with self.assertRaises(ValueError):
+                audit_sanitized_journal(
+                    journal, observed_at=self.START,
+                    max_age=timedelta(minutes=30),
+                )
+            os.chmod(journal, 0o600)
+            with open(journal, "r+", encoding="utf-8") as handle:
+                row = json.loads(handle.readline())
+                row["report"]["position_count"] = 1
+                handle.seek(0)
+                handle.write(json.dumps(row) + "\n")
+                handle.truncate()
+            with self.assertRaises(ValueError):
+                audit_sanitized_journal(
+                    journal, observed_at=self.START,
+                    max_age=timedelta(minutes=30),
+                )
+
+            os.remove(journal)
+            append_sanitized_observation(
+                report(self.START + timedelta(minutes=1)), journal,
+            )
+            append_sanitized_observation(report(self.START), journal)
+            with self.assertRaises(ValueError):
+                audit_sanitized_journal(
+                    journal, observed_at=self.START,
+                    max_age=timedelta(minutes=30),
+                )
 
 
 if __name__ == "__main__":
