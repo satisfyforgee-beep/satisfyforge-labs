@@ -103,6 +103,8 @@ python3 trading-lab/alpaca_inventory_probe.py
 python3 trading-lab/alpaca_inventory_probe.py --network --keychain
 python3 trading-lab/alpaca_inventory_probe.py --network --keychain \
   --journal /private/path/alpaca-inventory-sanitized.jsonl
+python3 trading-lab/alpaca_inventory_probe.py \
+  --audit-journal /private/path/alpaca-inventory-sanitized.jsonl
 ```
 
 `--journal` is optional and never stores raw provider bodies. It validates the
@@ -110,6 +112,13 @@ exact sanitized report schema, locks the local JSONL file, forces mode `0600`,
 rejects symlinks or malformed prior rows, computes a stable SHA-256 observation
 ID, and skips duplicates durably. The parent directory must already exist. No
 scheduler, upload, alert, order, or account mutation is added.
+
+`--audit-journal` is a separate read-only mode. It requires an exact private
+regular file, revalidates every sanitized row and SHA-256 observation ID under a
+shared lock, rejects duplicates and non-monotonic captures, and classifies only
+the latest row as `FRESH_FENCED`, `STALE_FENCED`, `LATEST_NOT_FENCED`, or
+`EMPTY_JOURNAL`. Even a fresh fenced result keeps broker submission and live
+money hard-disabled; it is evidence for operator review, never order authority.
 
 ## Important boundaries and roadmap
 
