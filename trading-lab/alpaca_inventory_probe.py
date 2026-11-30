@@ -12,8 +12,9 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -42,6 +43,9 @@ _INVENTORY_STATES = {
     "HALT_INVENTORY_UNVERIFIED",
 }
 _ELIGIBILITY_STATES = {"UNKNOWN", "BLOCKED", "REVIEW_REQUIRED"}
+_AUDIT_STATES = {
+    "FRESH_FENCED", "STALE_FENCED", "LATEST_NOT_FENCED", "EMPTY_JOURNAL",
+}
 
 
 def _base_report(*, network_attempted: bool, keychain_opted_in: bool) -> dict:
@@ -157,7 +161,128 @@ def _validated_sanitized_report(report: dict) -> dict:
             raise ValueError("Capture time must be an RFC3339 string") from exc
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             raise ValueError("Capture time must include a timezone")
+    if report["inventory_status"] == "FENCED":
+        if not report["network_attempted"] or captured_at is None:
+            raise ValueError("Fenced inventory requires a timestamped network capture")
+        if report["cash_only_eligibility"] == "UNKNOWN" or any(
+                report[name] is None
+                for name in ("position_count", "open_order_count")):
+            raise ValueError("Fenced inventory requires classified counts")
+    elif captured_at is not None or any(
+            report[name] is not None
+            for name in ("position_count", "open_order_count")) \
+            or report["cash_only_eligibility"] != "UNKNOWN":
+        raise ValueError("Unfenced inventory cannot carry capture evidence")
     return dict(report)
+
+
+def _read_validated_journal(journal_path: Path) -> list[dict]:
+    """Read a private sanitized journal under a shared lock and verify hashes."""
+    path = Path(journal_path)
+    if not path.name or path.is_symlink():
+        raise ValueError("Journal requires a regular non-symlink path")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("Journal could not be opened safely") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("Journal must be a private regular file with mode 0600")
+        with os.fdopen(descriptor, "r", encoding="utf-8") as journal:
+            descriptor = -1
+            fcntl.flock(journal.fileno(), fcntl.LOCK_SH)
+            records = []
+            seen = set()
+            previous_capture = None
+            for number, line in enumerate(journal, start=1):
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Malformed sanitized journal row {number}",
+                    ) from exc
+                if not isinstance(record, dict) or set(record) != {
+                        "observation_id", "report"}:
+                    raise ValueError(
+                        f"Malformed sanitized journal row {number}",
+                    )
+                report = _validated_sanitized_report(record["report"])
+                canonical = json.dumps(
+                    report, sort_keys=True, separators=(",", ":"),
+                )
+                expected = "sha256:" + hashlib.sha256(
+                    canonical.encode("utf-8"),
+                ).hexdigest()
+                if record["observation_id"] != expected:
+                    raise ValueError(f"Sanitized journal hash mismatch at row {number}")
+                if expected in seen:
+                    raise ValueError(f"Duplicate sanitized journal row {number}")
+                seen.add(expected)
+                if report["captured_at"] is not None:
+                    captured = datetime.fromisoformat(
+                        report["captured_at"].replace("Z", "+00:00"),
+                    )
+                    if previous_capture is not None and captured <= previous_capture:
+                        raise ValueError(
+                            f"Non-monotonic sanitized capture at row {number}",
+                        )
+                    previous_capture = captured
+                records.append({"observation_id": expected, "report": report})
+            return records
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def audit_sanitized_journal(journal_path: Path, *, observed_at: datetime,
+                            max_age: timedelta) -> dict:
+    """Return a fail-closed, read-only health summary for sanitized evidence."""
+    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+        raise ValueError("Audit time must include a timezone")
+    if max_age <= timedelta(0):
+        raise ValueError("Maximum journal age must be positive")
+    records = _read_validated_journal(journal_path)
+    summary = {
+        "mode": "ALPACA_PAPER_SANITIZED_JOURNAL_AUDIT",
+        "status": "EMPTY_JOURNAL",
+        "row_count": len(records),
+        "latest_inventory_status": None,
+        "latest_cash_only_eligibility": None,
+        "latest_position_count": None,
+        "latest_open_order_count": None,
+        "latest_captured_at": None,
+        "max_age_seconds": int(max_age.total_seconds()),
+        "broker_order_submission_enabled": False,
+        "live_money_enabled": False,
+        "raw_provider_data_displayed": False,
+    }
+    if not records:
+        return summary
+    latest = records[-1]["report"]
+    summary.update({
+        "latest_inventory_status": latest["inventory_status"],
+        "latest_cash_only_eligibility": latest["cash_only_eligibility"],
+        "latest_position_count": latest["position_count"],
+        "latest_open_order_count": latest["open_order_count"],
+        "latest_captured_at": latest["captured_at"],
+    })
+    if latest["inventory_status"] != "FENCED":
+        summary["status"] = "LATEST_NOT_FENCED"
+        return summary
+    captured = datetime.fromisoformat(
+        latest["captured_at"].replace("Z", "+00:00"),
+    )
+    age = observed_at.astimezone(timezone.utc) - captured.astimezone(timezone.utc)
+    summary["status"] = (
+        "FRESH_FENCED" if timedelta(0) <= age <= max_age else "STALE_FENCED"
+    )
+    if summary["status"] not in _AUDIT_STATES:
+        raise AssertionError("Unexpected audit status")
+    return summary
 
 
 def append_sanitized_observation(report: dict, journal_path: Path) -> dict:
@@ -239,7 +364,25 @@ def main() -> int:
         "--journal", type=Path,
         help="Append only the sanitized report to a locked local JSONL journal",
     )
+    parser.add_argument(
+        "--audit-journal", type=Path,
+        help="Read and verify an existing sanitized journal without provider access",
+    )
+    parser.add_argument(
+        "--max-age-seconds", type=int, default=1800,
+        help="Maximum age for a fenced journal capture during read-only audit",
+    )
     args = parser.parse_args()
+    if args.audit_journal is not None:
+        if args.network or args.keychain or args.journal is not None:
+            parser.error("--audit-journal cannot be combined with capture options")
+        audit = audit_sanitized_journal(
+            args.audit_journal,
+            observed_at=datetime.now(timezone.utc),
+            max_age=timedelta(seconds=args.max_age_seconds),
+        )
+        print(json.dumps({"audit": audit}, indent=2))
+        return 0
     report = check_alpaca_inventory(
         network=args.network,
         allow_keychain=args.keychain,
