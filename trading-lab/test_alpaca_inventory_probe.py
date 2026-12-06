@@ -331,5 +331,78 @@ class AlpacaInventoryProbeTests(unittest.TestCase):
                 )
 
 
+    def test_journal_audit_rejects_duplicate_symlink_and_malformed_rows(self):
+        report = {
+            **check_alpaca_inventory(network=False),
+            "network_attempted": True,
+            "inventory_status": "FENCED",
+            "cash_only_eligibility": "REVIEW_REQUIRED",
+            "position_count": 0,
+            "open_order_count": 0,
+            "captured_at": self.START.isoformat(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            append_sanitized_observation(report, journal)
+            with open(journal, encoding="utf-8") as handle:
+                row = handle.read()
+            with open(journal, "a", encoding="utf-8") as handle:
+                handle.write(row)
+            with self.assertRaises(ValueError):
+                audit_sanitized_journal(
+                    journal, observed_at=self.START,
+                    max_age=timedelta(minutes=30),
+                )
+
+            os.remove(journal)
+            append_sanitized_observation(report, journal)
+            link = os.path.join(directory, "audit-link.jsonl")
+            os.symlink(journal, link)
+            with self.assertRaises(ValueError):
+                audit_sanitized_journal(
+                    link, observed_at=self.START,
+                    max_age=timedelta(minutes=30),
+                )
+
+            malformed = os.path.join(directory, "malformed.jsonl")
+            with open(malformed, "w", encoding="utf-8") as handle:
+                handle.write("{}\\n")
+            os.chmod(malformed, 0o600)
+            with self.assertRaises(ValueError):
+                audit_sanitized_journal(
+                    malformed, observed_at=self.START,
+                    max_age=timedelta(minutes=30),
+                )
+
+    def test_journal_audit_future_capture_is_stale_without_network(self):
+        future = {
+            **check_alpaca_inventory(network=False),
+            "network_attempted": True,
+            "inventory_status": "FENCED",
+            "cash_only_eligibility": "REVIEW_REQUIRED",
+            "position_count": 0,
+            "open_order_count": 0,
+            "captured_at": (self.START + timedelta(seconds=1)).isoformat(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            append_sanitized_observation(future, journal)
+            with mock.patch(
+                    "alpaca_inventory_probe.load_credentials",
+                    side_effect=AssertionError("credential read attempted"),
+            ), mock.patch(
+                    "alpaca_inventory_probe.capture_alpaca_inventory",
+                    side_effect=AssertionError("provider request attempted"),
+            ):
+                result = audit_sanitized_journal(
+                    journal, observed_at=self.START,
+                    max_age=timedelta(minutes=30),
+                )
+            self.assertEqual(result["status"], "STALE_FENCED")
+            self.assertFalse(result["broker_order_submission_enabled"])
+            self.assertFalse(result["live_money_enabled"])
+            self.assertFalse(result["raw_provider_data_displayed"])
+
+
 if __name__ == "__main__":
     unittest.main()
