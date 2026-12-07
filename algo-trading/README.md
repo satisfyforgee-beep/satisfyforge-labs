@@ -42,6 +42,28 @@ buy-and-hold changes. Parameters are fixed, **not optimized**, and the sample
 demo is entirely synthetic. Real research needs many separate periods,
 regimes and known transaction costs before a strategy is considered promising.
 
+The evaluation library can also bind supplied bars to an offline, fully
+paginated Alpaca stock-bar capture observed by an explicit research cutoff
+after the final captured bar.  The capture must state the IEX feed, adjustment
+mode and symbol-mapping `asof` date, and its exact normalized OHLCV content must
+match the evaluated bars.  This is an audit control only: it performs no HTTP
+request and is not fill, order or alpha evidence.
+
+Captured stock trades can also be checked with the bounded offline
+`classify_stock_trade_bar_updates` negative control. It preserves Alpaca's
+documented distinction between minute and daily aggregation for prior-reference
+and derivatively priced trades, applies the strictest rule when conditions are
+combined, and identifies odd lots as volume-only. Unknown conditions or
+condition/tape conflicts fail closed. Even a price-eligible aggregation result
+is explicitly not executable quote, fill, order, or alpha evidence.
+
+Historical crypto quotes can be bound to a fully captured, offline
+`replay_crypto_quotes_as_of` audit. It requires explicit Alpaca location,
+requested symbols, interval and entitlement provenance, exhausts the captured
+page-token chain, enforces the documented `us-1` coverage start, and rejects
+missing-symbol coverage, crossed/duplicate quotes and future leakage. A quote
+capture remains research data only and can never be promoted to fill evidence.
+
 ## Optional official paper data (read-only)
 1. Create an Alpaca **paper account** at https://app.alpaca.markets/paper/dashboard .
 2. Put API credentials in LOCAL environment variables, never in Git or chat:
@@ -64,6 +86,14 @@ python3 algo-trading/data_preflight.py
 python3 algo-trading/data_preflight.py --keychain
 python3 algo-trading/data_preflight.py --keychain --network
 ```
+
+capture_alpaca_inventory reuses the same no-redirect, paper-host-only
+preflight transport to collect the four timestamped GET envelopes required by
+the trading-lab account read fence: account, positions, open orders, then
+account again. It accepts only the exact paper host and complete open-order
+query, keeps credentials out of the returned capture, and has no POST, logging,
+or persistence path. The raw response may still contain private account fields;
+pass it directly to normalize_alpaca_inventory_capture and never print it.
 
 - The default performs **no network calls or Keychain reads** and checks only
   for existing `TRADIER_SANDBOX_TOKEN`, `ALPACA_PAPER_KEY`, and

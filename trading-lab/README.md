@@ -61,6 +61,65 @@ are available in the *offline manual/synthetic order ledger* but do not have
 validated option-chain or exchange-price signal-to-order adapters. This is a
 deliberate safety boundary, not a claim that those asset classes are ignored.
 
+`validate_crypto_buy_contract` is a separate, pure offline provider-contract
+guard. It accepts only documented crypto market/limit/stop-limit order shapes
+with GTC/IOC, exactly one of quantity or notional, captured pair-specific
+minimums/increments, an explicit conservative fee, and sufficient cash. It
+rejects DAY, stop-market, bracket/OCO/OTO, ambiguous sizing and missing risk
+metadata before anything can touch the journal. Its output explicitly forbids
+broker submission and is not a fill, signal, adapter, or profit result.
+
+`validate_crypto_account_preflight` adds a second offline boundary around that
+contract. It requires complete paper-account, position, and open-order captures;
+counts long equity, option, and crypto cost basis together; reserves unfilled
+buy orders; and rejects margin-like buying power, shorts, duplicate symbol or
+client intent, ambiguous market-order reservations, daily-loss breaches, and
+projected cash/exposure/position-cap breaches. It still returns
+`broker_submit_allowed=false`: provider GETs and an independent post-order
+readback are intentionally absent.
+
+`normalize_alpaca_inventory_capture` is the offline adapter into that boundary.
+It accepts only timestamped, sequential `GET` responses from the exact Alpaca
+paper host: account before, positions, `status=open` orders, then account again.
+Both account reads must match on every field used by the cash-only preflight, so
+a changing account cannot be combined with stale inventory. It also enforces the
+documented 500-order page limit, rejects live-host/write-method drift, malformed
+or slow/stale captures, and strips account numbers, asset IDs, and unrelated
+provider fields. The downstream preflight requires this read fence, rechecks
+provider/host/freshness, and reserves standard option buys at the 100-share
+contract multiplier. Neither function performs a request or authorizes an order.
+
+`alpaca_inventory_probe.py` is the bounded operator bridge between the existing
+GET-only capture and that normalizer. It defaults to no credential read and no
+network; `--network --keychain` opts into exactly four paper-host GETs and the
+two exact Alpaca paper Keychain entries. Raw response bodies never reach stdout.
+The report contains only the fenced status, cash-only eligibility category,
+position/open-order counts, capture timestamp, and hardcoded disabled execution
+flags. A failed, incomplete, stale, changing, margin-like, or short inventory
+cannot be promoted to order authorization.
+
+```bash
+python3 trading-lab/alpaca_inventory_probe.py
+python3 trading-lab/alpaca_inventory_probe.py --network --keychain
+python3 trading-lab/alpaca_inventory_probe.py --network --keychain \
+  --journal /private/path/alpaca-inventory-sanitized.jsonl
+python3 trading-lab/alpaca_inventory_probe.py \
+  --audit-journal /private/path/alpaca-inventory-sanitized.jsonl
+```
+
+`--journal` is optional and never stores raw provider bodies. It validates the
+exact sanitized report schema, locks the local JSONL file, forces mode `0600`,
+rejects symlinks or malformed prior rows, computes a stable SHA-256 observation
+ID, and skips duplicates durably. The parent directory must already exist. No
+scheduler, upload, alert, order, or account mutation is added.
+
+`--audit-journal` is a separate read-only mode. It requires an exact private
+regular file, revalidates every sanitized row and SHA-256 observation ID under a
+shared lock, rejects duplicates and non-monotonic captures, and classifies only
+the latest row as `FRESH_FENCED`, `STALE_FENCED`, `LATEST_NOT_FENCED`, or
+`EMPTY_JOURNAL`. Even a fresh fenced result keeps broker submission and live
+money hard-disabled; it is evidence for operator review, never order authority.
+
 ## Important boundaries and roadmap
 
 1. No broker API keys in this public GitHub repository or test logs. Future

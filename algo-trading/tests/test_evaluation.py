@@ -4,8 +4,10 @@ from datetime import datetime, timedelta, timezone
 
 from zerocost_bot.engine import Bar, Settings
 from zerocost_bot.evaluation import (
-    evaluate_holdout, replay_corporate_actions_as_of,
-    replay_stock_trades_as_of,
+    classify_stock_trade_bar_updates, evaluate_holdout,
+    replay_corporate_actions_as_of,
+    replay_crypto_quotes_as_of,
+    replay_stock_bars_as_of, replay_stock_trades_as_of,
 )
 
 
@@ -53,6 +55,123 @@ class HistoricalHoldoutTests(unittest.TestCase):
         original = settings.__dict__.copy()
         evaluate_holdout(sample(), settings)
         self.assertEqual(settings.__dict__, original)
+
+
+def captured_bar(bar, **changes):
+    values = {
+        "symbol": bar.symbol,
+        "time": bar.time.isoformat(),
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "volume": bar.volume,
+    }
+    values.update(changes)
+    return values
+
+
+def bar_page(snapshot_id, observed_at, bars, *, token=None, next_token=None,
+             adjustment="raw", symbol_asof="2026-10-19"):
+    return {
+        "snapshot_id": snapshot_id,
+        "observed_at": observed_at,
+        "source": "ALPACA_STOCK_BARS",
+        "feed": "iex",
+        "symbol": "DEMO",
+        "adjustment": adjustment,
+        "symbol_asof": symbol_asof,
+        "timeframe": "1Min",
+        "page_token": token,
+        "next_page_token": next_token,
+        "bars": list(bars),
+    }
+
+
+class StockBarPointInTimeTests(unittest.TestCase):
+    cutoff = datetime(2026, 10, 19, 15, 25, tzinfo=timezone.utc)
+
+    def test_complete_pagination_and_explicit_query_provenance(self):
+        rows = sample(4)
+        pages = [
+            bar_page("snapshot-a", "2026-10-19T15:20:00Z",
+                     [captured_bar(x) for x in rows[:2]], next_token="p2",
+                     adjustment="split"),
+            bar_page("snapshot-a", "2026-10-19T15:20:00Z",
+                     [captured_bar(x) for x in rows[2:]], token="p2",
+                     adjustment="split"),
+        ]
+        result = replay_stock_bars_as_of(
+            pages, as_of=self.cutoff, symbol="DEMO", adjustment="split",
+            symbol_asof="2026-10-19")
+        self.assertEqual(result["pages_exhausted"], 2)
+        self.assertEqual(result["bars"], 4)
+        self.assertEqual(result["adjustment"], "split")
+        self.assertEqual(result["symbol_asof"], "2026-10-19")
+        self.assertEqual(len(result["content_sha256"]), 64)
+
+    def test_later_revised_snapshot_never_leaks_backward(self):
+        row = sample(1)[0]
+        pages = [
+            bar_page("early", "2026-10-19T15:20:00Z",
+                     [captured_bar(row)]),
+            bar_page("late", "2026-10-20T13:20:00Z",
+                     [captured_bar(row, close=99)]),
+        ]
+        result = replay_stock_bars_as_of(
+            pages, as_of=self.cutoff, symbol="DEMO", adjustment="raw",
+            symbol_asof="2026-10-19")
+        self.assertEqual(result["snapshot_id"], "early")
+
+    def test_unknown_adjustment_asof_or_incomplete_pages_fail_closed(self):
+        row = captured_bar(sample(1)[0])
+        valid = [bar_page("s", "2026-10-19T15:20:00Z", [row])]
+        with self.assertRaisesRegex(ValueError, "adjustment"):
+            replay_stock_bars_as_of(
+                valid, as_of=self.cutoff, symbol="DEMO", adjustment="unknown",
+                symbol_asof="2026-10-19")
+        with self.assertRaisesRegex(ValueError, "as-of"):
+            replay_stock_bars_as_of(
+                valid, as_of=self.cutoff, symbol="DEMO", adjustment="raw",
+                symbol_asof="current")
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            replay_stock_bars_as_of(
+                [bar_page("s", "2026-10-19T15:20:00Z", [row],
+                          next_token="missing")],
+                as_of=self.cutoff, symbol="DEMO", adjustment="raw",
+                symbol_asof="2026-10-19")
+
+    def test_holdout_requires_exact_audited_bar_content(self):
+        rows = sample()
+        pages = [bar_page(
+            "exact", "2026-10-19T15:20:00Z",
+            [captured_bar(row) for row in rows])]
+        report = evaluate_holdout(
+            rows, stock_bar_pages=pages, stock_bar_as_of=self.cutoff,
+            stock_bar_adjustment="raw", stock_bar_symbol_asof="2026-10-19")
+        self.assertEqual(report["stock_bar_audit"]["snapshot_id"], "exact")
+        changed = list(rows)
+        changed[-1] = replace(changed[-1], close=changed[-1].close + 0.01,
+                              high=changed[-1].high + 0.01)
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            evaluate_holdout(
+                changed, stock_bar_pages=pages, stock_bar_as_of=self.cutoff,
+                stock_bar_adjustment="raw",
+                stock_bar_symbol_asof="2026-10-19")
+
+    def test_holdout_rejects_future_or_partial_audit_configuration(self):
+        rows = sample()
+        pages = [bar_page(
+            "exact", "2026-10-19T15:20:00Z",
+            [captured_bar(row) for row in rows])]
+        with self.assertRaisesRegex(ValueError, "supplied together"):
+            evaluate_holdout(rows, stock_bar_pages=pages)
+        with self.assertRaisesRegex(ValueError, "evaluation end"):
+            evaluate_holdout(
+                rows, stock_bar_pages=pages,
+                stock_bar_as_of=rows[-1].time - timedelta(seconds=1),
+                stock_bar_adjustment="raw",
+                stock_bar_symbol_asof="2026-10-19")
 
 
 def stock_event(event_id, sequence, arrived_at, event_type="trade", **updates):
@@ -181,6 +300,241 @@ class StockTradeCorrectionReplayTests(unittest.TestCase):
         self.assertIn("not bar, signal, quote, fill, or order", result["warning"])
         self.assertEqual(result["mode"],
                          "OFFLINE_POINT_IN_TIME_STOCK_TRADE_REPLAY")
+
+
+class StockTradeConditionEligibilityTests(unittest.TestCase):
+    cutoff = datetime(2026, 10, 19, 13, 35, tzinfo=timezone.utc)
+
+    def test_regular_nasdaq_sale_updates_all_bar_components(self):
+        result = classify_stock_trade_bar_updates(
+            tape="C", bar_type="minute", conditions=["@"])
+        self.assertEqual(result["open_close_update"], "ALWAYS")
+        self.assertEqual(result["high_low_update"], "ALWAYS")
+        self.assertEqual(result["volume_update"], "ALWAYS")
+        self.assertTrue(result["can_seed_complete_bar"])
+        self.assertFalse(result["execution_evidence"])
+        self.assertFalse(result["fill_inference_allowed"])
+
+    def test_odd_lot_is_volume_only_not_price_or_fill_evidence(self):
+        result = classify_stock_trade_bar_updates(
+            tape="C", bar_type="minute", conditions=["I"])
+        self.assertTrue(result["volume_only"])
+        self.assertEqual(result["open_close_update"], "NEVER")
+        self.assertEqual(result["high_low_update"], "NEVER")
+        self.assertFalse(result["can_seed_complete_bar"])
+        self.assertFalse(result["fill_inference_allowed"])
+
+    def test_prior_reference_differs_between_minute_and_daily_bars(self):
+        minute = classify_stock_trade_bar_updates(
+            tape="C", bar_type="minute", conditions=["P"])
+        daily = classify_stock_trade_bar_updates(
+            tape="C", bar_type="daily", conditions=["P"])
+        self.assertTrue(minute["volume_only"])
+        self.assertEqual(daily["open_close_update"], "FIRST_ONLY")
+        self.assertEqual(daily["high_low_update"], "ALWAYS")
+        self.assertTrue(daily["can_seed_complete_bar"])
+
+    def test_multiple_conditions_apply_the_strictest_rule(self):
+        odd_lot = classify_stock_trade_bar_updates(
+            tape="C", bar_type="daily", conditions=["@", "4", "I"])
+        derived = classify_stock_trade_bar_updates(
+            tape="C", bar_type="daily", conditions=["@", "4"])
+        self.assertTrue(odd_lot["volume_only"])
+        self.assertEqual(derived["open_close_update"], "FIRST_ONLY")
+        self.assertEqual(derived["high_low_update"], "ALWAYS")
+
+    def test_unknown_duplicate_or_tape_conflicting_condition_fails_closed(self):
+        cases = [
+            {"tape": "C", "bar_type": "minute", "conditions": ["?"]},
+            {"tape": "C", "bar_type": "minute", "conditions": ["I", "I"]},
+            {"tape": "A", "bar_type": "minute", "conditions": ["@"]},
+            {"tape": "O", "bar_type": "daily", "conditions": ["4"]},
+        ]
+        for values in cases:
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    classify_stock_trade_bar_updates(**values)
+
+    def test_future_arrival_does_not_change_point_in_time_condition_audit(self):
+        events = [
+            stock_event("capture-1", 1, "2026-10-19T13:30:01Z"),
+            stock_event("capture-2", 2, "2026-10-20T13:30:01Z",
+                        trade_id="trade-2", conditions=["I"]),
+        ]
+        point_in_time = replay_stock_trades_as_of(
+            events, symbol="DEMO", as_of=self.cutoff)
+        self.assertEqual(len(point_in_time["trades"]), 1)
+        result = classify_stock_trade_bar_updates(
+            tape="C", bar_type="minute",
+            conditions=point_in_time["trades"][0]["conditions"])
+        self.assertFalse(result["volume_only"])
+
+
+def crypto_quote(symbol, time, bid="100", ask="101"):
+    return {
+        "symbol": symbol,
+        "time": time,
+        "bid_price": bid,
+        "bid_size": "0.5",
+        "ask_price": ask,
+        "ask_size": "0.6",
+    }
+
+
+def crypto_quote_page(snapshot_id, observed_at, quotes, *, token=None,
+                      next_token=None, location="us-1",
+                      symbols=("BTC/USD", "ETH/USD"),
+                      start="2026-01-01T23:00:00Z",
+                      end="2026-01-02T00:00:00Z",
+                      entitlement="real_time"):
+    return {
+        "snapshot_id": snapshot_id,
+        "observed_at": observed_at,
+        "source": "ALPACA_CRYPTO_QUOTES",
+        "location": location,
+        "symbols": list(symbols),
+        "start": start,
+        "end": end,
+        "entitlement": entitlement,
+        "page_token": token,
+        "next_page_token": next_token,
+        "quotes": list(quotes),
+    }
+
+
+class CryptoQuotePointInTimeTests(unittest.TestCase):
+    cutoff = datetime(2026, 1, 2, 0, 30, tzinfo=timezone.utc)
+    start = datetime(2026, 1, 1, 23, tzinfo=timezone.utc)
+    end = datetime(2026, 1, 2, 0, tzinfo=timezone.utc)
+
+    def replay(self, pages, **changes):
+        values = {
+            "as_of": self.cutoff,
+            "location": "us-1",
+            "symbols": ["BTC/USD", "ETH/USD"],
+            "start": self.start,
+            "end": self.end,
+        }
+        values.update(changes)
+        return replay_crypto_quotes_as_of(pages, **values)
+
+    def test_exhausts_total_limit_pages_and_proves_symbol_coverage(self):
+        pages = [
+            crypto_quote_page(
+                "capture-a", "2026-01-02T00:20:00Z",
+                [crypto_quote("BTC/USD", "2026-01-01T23:30:00Z")],
+                next_token="p2"),
+            crypto_quote_page(
+                "capture-a", "2026-01-02T00:20:00Z",
+                [crypto_quote("ETH/USD", "2026-01-01T23:31:00Z",
+                              bid="200", ask="201")], token="p2"),
+        ]
+        result = self.replay(pages)
+        self.assertEqual(result["pages_exhausted"], 2)
+        self.assertEqual(result["quotes_by_symbol"],
+                         {"BTC/USD": 1, "ETH/USD": 1})
+        self.assertEqual(result["location"], "us-1")
+        self.assertEqual(len(result["content_sha256"]), 64)
+        self.assertFalse(result["execution_evidence"])
+        self.assertFalse(result["fill_inference_allowed"])
+
+    def test_us1_coverage_location_and_symbols_are_explicit(self):
+        pages = [crypto_quote_page(
+            "capture-a", "2026-01-02T00:20:00Z", [
+                crypto_quote("BTC/USD", "2026-01-01T23:30:00Z"),
+                crypto_quote("ETH/USD", "2026-01-01T23:31:00Z"),
+            ])]
+        with self.assertRaisesRegex(ValueError, "predates us-1"):
+            self.replay(
+                pages,
+                start=datetime(2025, 10, 13, tzinfo=timezone.utc))
+        with self.assertRaisesRegex(ValueError, "provenance mismatch"):
+            self.replay(pages, location="eu-1")
+        with self.assertRaisesRegex(ValueError, "location"):
+            self.replay(pages, location="unknown")
+        with self.assertRaisesRegex(ValueError, "unique crypto symbols"):
+            self.replay(pages, symbols=["BTC/USD", "BTC/USD"])
+
+    def test_truncated_cycle_or_orphan_pagination_fails_closed(self):
+        row = crypto_quote("BTC/USD", "2026-01-01T23:30:00Z")
+        cases = [
+            [crypto_quote_page("s", "2026-01-02T00:20:00Z", [row],
+                               next_token="missing")],
+            [crypto_quote_page("s", "2026-01-02T00:20:00Z", [row],
+                               next_token="p2"),
+             crypto_quote_page("s", "2026-01-02T00:20:00Z", [], token="p2",
+                               next_token="p2")],
+            [crypto_quote_page("s", "2026-01-02T00:20:00Z", [row]),
+             crypto_quote_page("s", "2026-01-02T00:20:00Z", [], token="orphan")],
+            [crypto_quote_page("s", "2026-01-02T00:20:00Z", [row],
+                               next_token="p2"),
+             crypto_quote_page("s", "2026-01-02T00:20:00Z", [], token="p2"),
+             crypto_quote_page("s", "2026-01-02T00:20:00Z", [], token="p2")],
+        ]
+        for pages in cases:
+            with self.subTest(pages=pages):
+                with self.assertRaisesRegex(ValueError,
+                                            "pagination|page token"):
+                    self.replay(pages)
+
+    def test_missing_symbol_duplicate_or_crossed_quote_fails_closed(self):
+        missing = [crypto_quote_page(
+            "s", "2026-01-02T00:20:00Z",
+            [crypto_quote("BTC/USD", "2026-01-01T23:30:00Z")])]
+        with self.assertRaisesRegex(ValueError, "missing requested symbols"):
+            self.replay(missing)
+        duplicate = [crypto_quote_page(
+            "s", "2026-01-02T00:20:00Z", [
+                crypto_quote("BTC/USD", "2026-01-01T23:30:00Z"),
+                crypto_quote("BTC/USD", "2026-01-01T23:30:00Z"),
+                crypto_quote("ETH/USD", "2026-01-01T23:31:00Z"),
+            ])]
+        with self.assertRaisesRegex(ValueError, "Duplicate crypto quote"):
+            self.replay(duplicate)
+        crossed = [crypto_quote_page(
+            "s", "2026-01-02T00:20:00Z", [
+                crypto_quote("BTC/USD", "2026-01-01T23:30:00Z",
+                             bid="102", ask="101"),
+                crypto_quote("ETH/USD", "2026-01-01T23:31:00Z"),
+            ])]
+        with self.assertRaisesRegex(ValueError, "Crossed crypto quote"):
+            self.replay(crossed)
+
+    def test_entitlement_delay_and_future_quotes_fail_closed(self):
+        delayed = [crypto_quote_page(
+            "s", "2026-01-02T00:10:00Z", [
+                crypto_quote("BTC/USD", "2026-01-01T23:30:00Z"),
+                crypto_quote("ETH/USD", "2026-01-01T23:31:00Z"),
+            ], entitlement="delayed_15m")]
+        with self.assertRaisesRegex(ValueError, "delayed entitlement"):
+            self.replay(delayed)
+        unknown_entitlement = [crypto_quote_page(
+            "s", "2026-01-02T00:20:00Z", [], entitlement="unknown")]
+        with self.assertRaisesRegex(ValueError, "entitlement"):
+            self.replay(unknown_entitlement)
+        future = [crypto_quote_page(
+            "s", "2026-01-02T00:20:00Z", [
+                crypto_quote("BTC/USD", "2026-01-02T00:01:00Z"),
+                crypto_quote("ETH/USD", "2026-01-01T23:31:00Z"),
+            ])]
+        with self.assertRaisesRegex(ValueError, "outside captured interval"):
+            self.replay(future)
+
+    def test_later_snapshot_never_leaks_backward(self):
+        pages = [
+            crypto_quote_page("early", "2026-01-02T00:20:00Z", [
+                crypto_quote("BTC/USD", "2026-01-01T23:30:00Z"),
+                crypto_quote("ETH/USD", "2026-01-01T23:31:00Z"),
+            ]),
+            crypto_quote_page("late", "2026-01-03T00:20:00Z", [
+                crypto_quote("BTC/USD", "2026-01-01T23:30:00Z",
+                             bid="999", ask="1000"),
+                crypto_quote("ETH/USD", "2026-01-01T23:31:00Z",
+                             bid="999", ask="1000"),
+            ]),
+        ]
+        result = self.replay(pages)
+        self.assertEqual(result["snapshot_id"], "early")
 
 
 def action(action_id="split-1", *, revision=1, quality="complete"):
