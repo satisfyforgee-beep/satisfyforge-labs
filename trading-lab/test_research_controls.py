@@ -1,7 +1,10 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from research_controls import size_long, rank_markets, compare_equity, journal_report, risk_matched_hold
+from research_controls import (
+    compare_equity, journal_report, rank_markets, risk_matched_hold,
+    size_long, stress_execution_costs,
+)
 
 class ResearchControlsTests(unittest.TestCase):
     def args(self):
@@ -53,6 +56,76 @@ class ResearchControlsTests(unittest.TestCase):
         self.assertLessEqual(Decimal(r["allocation"]),1)
         rows[-1]["equity"]=300
         self.assertEqual(risk_matched_hold(rows,3)["allocation"],r["allocation"])
+    def cost_trades(self):
+        return [
+            dict(
+                trade_id="one", symbol="AAA",
+                opened_at="2026-01-01T14:30:00Z",
+                closed_at="2026-01-01T15:30:00Z",
+                quantity="2", entry_bid="99", entry_ask="100",
+                exit_bid="104", exit_ask="105", source="captured fixture",
+            ),
+            dict(
+                trade_id="two", symbol="BBB",
+                opened_at="2026-01-02T14:30:00Z",
+                closed_at="2026-01-02T15:30:00Z",
+                quantity="1", entry_bid="99", entry_ask="100",
+                exit_bid="95", exit_ask="96", source="captured fixture",
+            ),
+        ]
+
+    def test_execution_cost_stress_uses_executable_sides(self):
+        report = stress_execution_costs(
+            self.cost_trades(),
+            [
+                dict(name="spread_only", fee_bps=0, slippage_bps=0),
+                dict(name="stressed", fee_bps=10, slippage_bps=25),
+            ],
+            initial_cash=500,
+        )
+        baseline, stressed = report["scenarios"]
+        self.assertEqual(baseline["gross_pnl_before_added_costs"], "3")
+        self.assertEqual(baseline["net_pnl"], "3")
+        self.assertGreater(
+            Decimal(stressed["added_execution_cost"]),
+            Decimal(baseline["added_execution_cost"]),
+        )
+        self.assertLess(
+            Decimal(stressed["net_pnl"]),
+            Decimal(baseline["net_pnl"]),
+        )
+        self.assertEqual(stressed["completed_trade_count"], 2)
+        self.assertFalse(report["broker_submit_allowed"])
+
+    def test_execution_cost_stress_fails_closed(self):
+        report = stress_execution_costs(
+            self.cost_trades(),
+            [dict(name="too_large", fee_bps=10, slippage_bps=5)],
+            initial_cash=50,
+        )
+        scenario = report["scenarios"][0]
+        self.assertEqual(scenario["status"], "INSUFFICIENT_CASH")
+        self.assertEqual(scenario["completed_trade_count"], 0)
+        self.assertNotIn("net_pnl", scenario)
+
+        invalid = self.cost_trades()
+        invalid[1]["opened_at"] = "2026-01-01T15:00:00Z"
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            stress_execution_costs(
+                invalid,
+                [dict(name="base", fee_bps=0, slippage_bps=0)],
+                initial_cash=500,
+            )
+
+        crossed = self.cost_trades()
+        crossed[0]["entry_bid"] = "101"
+        with self.assertRaisesRegex(ValueError, "quote evidence"):
+            stress_execution_costs(
+                crossed,
+                [dict(name="base", fee_bps=0, slippage_bps=0)],
+                initial_cash=500,
+            )
+
     def test_journal(self):
         class Engine:
             def orders(self):

@@ -120,6 +120,22 @@ the latest row as `FRESH_FENCED`, `STALE_FENCED`, `LATEST_NOT_FENCED`, or
 `EMPTY_JOURNAL`. Even a fresh fenced result keeps broker submission and live
 money hard-disabled; it is evidence for operator review, never order authority.
 
+## Offline research evidence controls
+
+`research_controls.py` contains advisory, broker-free volatility sizing,
+multi-market ranking, cash and frozen risk-matched benchmarks, journal reporting,
+and execution-cost stress testing. `stress_execution_costs` accepts only
+sequential sourced round trips with complete non-crossed entry and exit
+bid/ask evidence. It prices buys from the captured ask and sells from the
+captured bid, then applies caller-declared fee and adverse-slippage scenarios.
+A scenario that cannot fund every fixed trade from the supplied cash stops as
+`INSUFFICIENT_CASH`; it never drops a trade to improve the result.
+
+The stress report includes trade counts, gross P&L before added costs, added
+execution cost, net P&L/return and closed-trade drawdown. It explicitly excludes
+market impact, queue position, unmodeled latency gaps and intratrade drawdown.
+It cannot submit orders and is not a forecast or permission to trade.
+
 ## Important boundaries and roadmap
 
 1. No broker API keys in this public GitHub repository or test logs. Future
