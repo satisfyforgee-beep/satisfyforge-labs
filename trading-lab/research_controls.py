@@ -140,6 +140,149 @@ def compare_equity(observations, *, allocation="0.5", annual_cash_rate="0"):
             "paper_only":True,"benchmark_note":"Ex-ante allocation match, not volatility matched"}
 
 
+def stress_execution_costs(round_trips, scenarios, *, initial_cash):
+    """Stress fixed, sourced round trips with executable-side costs.
+
+    Buys start from the captured ask and sells from the captured bid.  Each
+    scenario adds symmetric adverse slippage and notional fees.  Trades must be
+    sequential because this bounded evaluator models one cash pool and refuses
+    to invent intratrade marks.  It does not rerun or tune strategy signals.
+    """
+    starting_cash = dec(initial_cash)
+    if starting_cash <= 0 or not isinstance(round_trips, (list, tuple)) \
+            or not round_trips or not isinstance(scenarios, (list, tuple)) \
+            or not scenarios:
+        raise ValueError("Trades, scenarios, and positive cash are required")
+
+    trades = []
+    seen_trades = set()
+    previous_close = None
+    required = {
+        "trade_id", "symbol", "opened_at", "closed_at", "quantity",
+        "entry_bid", "entry_ask", "exit_bid", "exit_ask", "source",
+    }
+    for row in round_trips:
+        if not isinstance(row, dict) or set(row) != required:
+            raise ValueError("Exact sourced round-trip fields are required")
+        trade_id = row["trade_id"]
+        symbol = row["symbol"]
+        source = row["source"]
+        if not isinstance(trade_id, str) or not trade_id \
+                or trade_id in seen_trades or not isinstance(symbol, str) \
+                or not symbol or not isinstance(source, str) or not source:
+            raise ValueError("Trade identity, symbol, and source are required")
+        opened = utc(row["opened_at"])
+        closed = utc(row["closed_at"])
+        quantity, entry_bid, entry_ask, exit_bid, exit_ask = map(
+            dec, (
+                row["quantity"], row["entry_bid"], row["entry_ask"],
+                row["exit_bid"], row["exit_ask"],
+            ),
+        )
+        if quantity <= 0 or min(entry_bid, entry_ask, exit_bid, exit_ask) <= 0 \
+                or entry_bid > entry_ask or exit_bid > exit_ask \
+                or opened >= closed or (
+                    previous_close is not None and opened < previous_close):
+            raise ValueError("Invalid or overlapping executable quote evidence")
+        seen_trades.add(trade_id)
+        previous_close = closed
+        trades.append({
+            "trade_id": trade_id,
+            "symbol": symbol,
+            "opened_at": opened,
+            "closed_at": closed,
+            "quantity": quantity,
+            "entry_ask": entry_ask,
+            "exit_bid": exit_bid,
+            "source": source,
+        })
+
+    parsed_scenarios = []
+    seen_scenarios = set()
+    for scenario in scenarios:
+        if not isinstance(scenario, dict) or set(scenario) != {
+                "name", "fee_bps", "slippage_bps"}:
+            raise ValueError("Exact cost scenario fields are required")
+        name = scenario["name"]
+        fee = dec(scenario["fee_bps"])
+        slippage = dec(scenario["slippage_bps"])
+        if not isinstance(name, str) or not name or name in seen_scenarios \
+                or min(fee, slippage) < 0 or max(fee, slippage) > 1000:
+            raise ValueError("Invalid or duplicate cost scenario")
+        seen_scenarios.add(name)
+        parsed_scenarios.append((name, fee, slippage))
+
+    results = []
+    for name, fee_bps, slippage_bps in parsed_scenarios:
+        cash = starting_cash
+        peak = starting_cash
+        maximum_drawdown = Decimal(0)
+        gross_pnl = Decimal(0)
+        execution_cost = Decimal(0)
+        completed = 0
+        status = "COMPLETE"
+        for trade in trades:
+            slip = slippage_bps / Decimal(10000)
+            fee = fee_bps / Decimal(10000)
+            quantity = trade["quantity"]
+            raw_buy = trade["entry_ask"] * quantity
+            raw_sell = trade["exit_bid"] * quantity
+            buy_notional = raw_buy * (Decimal(1) + slip)
+            sell_notional = raw_sell * (Decimal(1) - slip)
+            buy_fee = buy_notional * fee
+            sell_fee = sell_notional * fee
+            debit = buy_notional + buy_fee
+            credit = sell_notional - sell_fee
+            if debit > cash:
+                status = "INSUFFICIENT_CASH"
+                break
+            cash = cash - debit + credit
+            gross_pnl += raw_sell - raw_buy
+            execution_cost += (
+                buy_notional - raw_buy + raw_sell - sell_notional
+                + buy_fee + sell_fee
+            )
+            completed += 1
+            peak = max(peak, cash)
+            maximum_drawdown = max(
+                maximum_drawdown,
+                Decimal(1) - cash / peak,
+            )
+        result = {
+            "name": name,
+            "status": status,
+            "requested_trade_count": len(trades),
+            "completed_trade_count": completed,
+            "fee_bps": str(fee_bps),
+            "slippage_bps": str(slippage_bps),
+            "broker_submit_allowed": False,
+        }
+        if status == "COMPLETE":
+            net_pnl = cash - starting_cash
+            result.update({
+                "final_cash": str(cash),
+                "gross_pnl_before_added_costs": str(gross_pnl),
+                "added_execution_cost": str(execution_cost),
+                "net_pnl": str(net_pnl),
+                "net_return": str(net_pnl / starting_cash),
+                "max_closed_trade_drawdown": str(maximum_drawdown),
+                "positive_after_costs": net_pnl > 0,
+            })
+        results.append(result)
+    return {
+        "paper_only": True,
+        "broker_submit_allowed": False,
+        "initial_cash": str(starting_cash),
+        "trade_count": len(trades),
+        "scenarios": results,
+        "warning": (
+            "Fixed sourced round trips only; excludes market impact, queue "
+            "position, latency gaps beyond supplied slippage, and intratrade "
+            "drawdown. This is not a profit forecast or execution authority."
+        ),
+    }
+
+
 def journal_report(engine, observations):
     """Read existing SQLite paper journal; no separate fill ledger.
     Valuations must be independently supplied; never invent marks or drawdown.
