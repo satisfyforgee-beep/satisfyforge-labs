@@ -136,6 +136,16 @@ execution cost, net P&L/return and closed-trade drawdown. It explicitly excludes
 market impact, queue position, unmodeled latency gaps and intratrade drawdown.
 It cannot submit orders and is not a forecast or permission to trade.
 
+`journal_sourced_round_trips` is the fail-closed bridge from the existing
+SQLite paper journal to that evaluator. New order rows durably retain the
+instrument multiplier. The bridge exports only exact sequential equity/crypto
+buy-then-sell pairs whose fills equal the captured executable ask/bid and whose
+non-delayed quote evidence is complete. It excludes a final open position and
+blocks the entire export on scaling, overlap, partial exits, options, fees,
+legacy rows without multipliers, malformed quotes, or unmatched exits. This
+prevents a synthetic close or understated option cost from becoming reported
+performance.
+
 ## Important boundaries and roadmap
 
 1. No broker API keys in this public GitHub repository or test logs. Future

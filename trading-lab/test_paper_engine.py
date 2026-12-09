@@ -101,6 +101,10 @@ class PaperEngineTests(unittest.TestCase):
         self.assertEqual(summary["closed_exits"], 1)
         self.assertEqual(D(summary["realized_pnl"]), D("-11.30"))
         self.assertEqual(summary["win_rate"], "0")
+        self.assertEqual(
+            [row["multiplier"] for row in self.engine.orders()],
+            ["100", "100"],
+        )
 
     def test_fractional_crypto_and_no_shorting(self):
         order = self.order(inst=CRYPTO, qty="0.05", limit="500")
