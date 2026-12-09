@@ -2,8 +2,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from research_controls import (
-    compare_equity, journal_report, rank_markets, risk_matched_hold,
-    size_long, stress_execution_costs,
+    compare_equity, journal_report, journal_sourced_round_trips,
+    rank_markets, risk_matched_hold, size_long, stress_execution_costs,
 )
 
 class ResearchControlsTests(unittest.TestCase):
@@ -56,6 +56,77 @@ class ResearchControlsTests(unittest.TestCase):
         self.assertLessEqual(Decimal(r["allocation"]),1)
         rows[-1]["equity"]=300
         self.assertEqual(risk_matched_hold(rows,3)["allocation"],r["allocation"])
+    def journal_rows(self):
+        return [
+            dict(
+                client_id="entry", status="FILLED", symbol="AAA",
+                asset="equity", side="buy", quantity="2", multiplier="1",
+                timestamp="2026-01-01T14:30:10Z", quote_asof="2026-01-01T14:30:05Z",
+                quote_bid="99", quote_ask="100", fill_price="100", fee="0",
+                quote_source="captured entry", quote_delayed=0,
+            ),
+            dict(
+                client_id="exit", status="FILLED", symbol="AAA",
+                asset="equity", side="sell", quantity="2", multiplier="1",
+                timestamp="2026-01-01T15:30:10Z", quote_asof="2026-01-01T15:30:05Z",
+                quote_bid="104", quote_ask="105", fill_price="104", fee="0",
+                quote_source="captured exit", quote_delayed=0,
+            ),
+        ]
+
+    def journal_export(self, rows):
+        class Engine:
+            def orders(self):
+                return rows
+        return journal_sourced_round_trips(Engine())
+
+    def test_journal_round_trips_feed_cost_stress_without_invented_marks(self):
+        exported = self.journal_export(self.journal_rows())
+        self.assertEqual(exported["status"], "READY")
+        self.assertEqual(exported["round_trip_count"], 1)
+        report = stress_execution_costs(
+            exported["round_trips"],
+            [dict(name="base", fee_bps=0, slippage_bps=0)],
+            initial_cash=500,
+        )
+        self.assertEqual(report["trade_count"], 1)
+        self.assertEqual(report["scenarios"][0]["net_pnl"], "8")
+        self.assertFalse(exported["broker_submit_allowed"])
+
+    def test_journal_round_trip_export_excludes_final_open_position(self):
+        rows = self.journal_rows() + [
+            {**self.journal_rows()[0], "client_id": "still-open",
+             "symbol": "BBB", "timestamp": "2026-01-02T14:30:10Z",
+             "quote_asof": "2026-01-02T14:30:05Z"},
+        ]
+        exported = self.journal_export(rows)
+        self.assertEqual(exported["status"], "READY_WITH_OPEN_POSITION_EXCLUDED")
+        self.assertEqual(exported["round_trip_count"], 1)
+        self.assertTrue(exported["open_position_excluded"])
+
+    def test_journal_round_trip_export_fails_closed_on_unsafe_evidence(self):
+        cases = []
+        delayed = self.journal_rows()
+        delayed[0]["quote_delayed"] = 1
+        cases.append(delayed)
+        missing_multiplier = self.journal_rows()
+        missing_multiplier[0]["multiplier"] = None
+        cases.append(missing_multiplier)
+        partial_exit = self.journal_rows()
+        partial_exit[1]["quantity"] = "1"
+        cases.append(partial_exit)
+        overlap = [self.journal_rows()[0],
+                   {**self.journal_rows()[0], "client_id": "second-entry",
+                    "symbol": "BBB", "timestamp": "2026-01-01T14:40:10Z",
+                    "quote_asof": "2026-01-01T14:40:05Z"}]
+        cases.append(overlap)
+        for rows in cases:
+            with self.subTest(rows=rows):
+                exported = self.journal_export(rows)
+                self.assertEqual(exported["status"], "BLOCKED_UNSAFE_JOURNAL")
+                self.assertEqual(exported["round_trips"], [])
+                self.assertTrue(exported["blockers"])
+
     def cost_trades(self):
         return [
             dict(

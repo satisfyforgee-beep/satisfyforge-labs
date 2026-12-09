@@ -626,7 +626,8 @@ class PaperEngine:
                     reason TEXT NOT NULL, fill_price TEXT, fee TEXT,
                     realized_pnl TEXT NOT NULL DEFAULT '0',
                     signal_id TEXT, limit_price TEXT, quote_bid TEXT, quote_ask TEXT,
-                    quote_source TEXT, quote_asof TEXT, quote_delayed INTEGER
+                    quote_source TEXT, quote_asof TEXT, quote_delayed INTEGER,
+                    multiplier TEXT
                 );
             """)
             # Existing v0.1 SQLite journals must remain readable and recoverable.
@@ -634,7 +635,7 @@ class PaperEngine:
             for name, column_type in {
                 "signal_id": "TEXT", "limit_price": "TEXT", "quote_bid": "TEXT",
                 "quote_ask": "TEXT", "quote_source": "TEXT", "quote_asof": "TEXT",
-                "quote_delayed": "INTEGER",
+                "quote_delayed": "INTEGER", "multiplier": "TEXT",
             }.items():
                 if name not in current:
                     conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {column_type}")
@@ -772,14 +773,15 @@ class PaperEngine:
             conn.execute("""INSERT INTO orders
                 (client_id, fingerprint, timestamp, symbol, asset, side, quantity,
                  status, reason, fill_price, fee, realized_pnl, signal_id,
-                 limit_price, quote_bid, quote_ask, quote_source, quote_asof, quote_delayed)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 limit_price, quote_bid, quote_ask, quote_source, quote_asof,
+                 quote_delayed, multiplier)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (order.client_id, fingerprint, when.isoformat(), order.instrument.symbol,
                  order.instrument.asset, order.side, str(order.quantity), status, reason,
                  str(fill) if fill is not None else None, str(fee), str(pnl),
                  order.signal_id or None, str(order.limit_price), str(quote.bid),
                  str(quote.ask), quote.source, _utc(quote.asof).isoformat(),
-                 int(quote.delayed)))
+                 int(quote.delayed), str(order.instrument.multiplier)))
             return dict(conn.execute("SELECT * FROM orders WHERE client_id=?", (order.client_id,)).fetchone())
 
     def _execute(self, conn: sqlite3.Connection, order: PaperOrder, price: Decimal,

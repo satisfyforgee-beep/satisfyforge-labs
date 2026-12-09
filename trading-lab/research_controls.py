@@ -140,6 +140,139 @@ def compare_equity(observations, *, allocation="0.5", annual_cash_rate="0"):
             "paper_only":True,"benchmark_note":"Ex-ante allocation match, not volatility matched"}
 
 
+def journal_sourced_round_trips(engine):
+    """Export only complete, sequential paper round trips with quote evidence.
+
+    The paper engine remains the sole fill writer.  Rejected and unfilled
+    attempts are ignored, but any malformed filled row, overlapping inventory,
+    unsupported contract multiplier, or unmatched exit blocks the entire
+    export.  A final open position is reported and excluded rather than
+    fabricated into a close.
+    """
+    rows = engine.orders()
+    seen = set()
+    completed = []
+    open_entry = None
+    blockers = []
+
+    def block(reason, row=None):
+        blockers.append({
+            "reason": reason,
+            "client_id": row.get("client_id") if isinstance(row, dict) else None,
+        })
+
+    for row in rows:
+        if not isinstance(row, dict):
+            block("NON_MAPPING_JOURNAL_ROW")
+            break
+        client_id = row.get("client_id")
+        if not isinstance(client_id, str) or not client_id or client_id in seen:
+            block("MISSING_OR_DUPLICATE_CLIENT_ID", row)
+            break
+        seen.add(client_id)
+        if row.get("status") != "FILLED":
+            continue
+        try:
+            symbol = row["symbol"]
+            asset = row["asset"]
+            side = row["side"]
+            quantity = dec(row["quantity"])
+            multiplier = dec(row["multiplier"])
+            timestamp = utc(row["timestamp"])
+            quote_asof = utc(row["quote_asof"])
+            bid = dec(row["quote_bid"])
+            ask = dec(row["quote_ask"])
+            fill = dec(row["fill_price"])
+            fee = dec(row["fee"])
+            source = row["quote_source"]
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            block("INCOMPLETE_FILLED_ORDER_EVIDENCE", row)
+            break
+        if not isinstance(symbol, str) or not symbol or asset not in {
+                "equity", "crypto"} or side not in {"buy", "sell"}:
+            block("UNSUPPORTED_FILLED_ORDER", row)
+            break
+        if quantity <= 0 or multiplier != 1 or fee != 0:
+            block("UNSUPPORTED_MULTIPLIER_OR_FEE", row)
+            break
+        if bid <= 0 or ask <= 0 or bid > ask or quote_asof > timestamp \
+                or row.get("quote_delayed") not in (0, False) \
+                or not isinstance(source, str) or not source:
+            block("INVALID_EXECUTABLE_QUOTE_EVIDENCE", row)
+            break
+        expected_fill = ask if side == "buy" else bid
+        if fill != expected_fill:
+            block("FILL_NOT_ON_EXECUTABLE_QUOTE_SIDE", row)
+            break
+
+        evidence = {
+            "client_id": client_id,
+            "symbol": symbol,
+            "asset": asset,
+            "timestamp": timestamp,
+            "quantity": quantity,
+            "bid": bid,
+            "ask": ask,
+            "source": source,
+        }
+        if side == "buy":
+            if open_entry is not None:
+                block("OVERLAPPING_OR_SCALED_INVENTORY", row)
+                break
+            open_entry = evidence
+            continue
+        if open_entry is None:
+            block("UNMATCHED_EXIT", row)
+            break
+        if (symbol, asset, quantity) != (
+                open_entry["symbol"], open_entry["asset"], open_entry["quantity"]):
+            block("EXIT_DOES_NOT_CLOSE_EXACT_ENTRY", row)
+            break
+        if timestamp <= open_entry["timestamp"]:
+            block("NON_CHRONOLOGICAL_ROUND_TRIP", row)
+            break
+        completed.append({
+            "trade_id": f'{open_entry["client_id"]}|{client_id}',
+            "symbol": symbol,
+            "opened_at": open_entry["timestamp"].isoformat(),
+            "closed_at": timestamp.isoformat(),
+            "quantity": str(quantity),
+            "entry_bid": str(open_entry["bid"]),
+            "entry_ask": str(open_entry["ask"]),
+            "exit_bid": str(bid),
+            "exit_ask": str(ask),
+            "source": (
+                f'entry:{open_entry["source"]};exit:{source}'
+            ),
+        })
+        open_entry = None
+
+    if blockers:
+        status = "BLOCKED_UNSAFE_JOURNAL"
+        completed = []
+    elif completed:
+        status = (
+            "READY_WITH_OPEN_POSITION_EXCLUDED"
+            if open_entry is not None else "READY"
+        )
+    else:
+        status = "NO_COMPLETE_SOURCED_ROUND_TRIPS"
+    return {
+        "paper_only": True,
+        "broker_submit_allowed": False,
+        "status": status,
+        "round_trip_count": len(completed),
+        "round_trips": completed,
+        "open_position_excluded": open_entry is not None,
+        "blockers": blockers,
+        "warning": (
+            "Only exact sequential equity/crypto paper closes are exported; "
+            "options, fees, scaling, overlap, partial exits, missing multipliers, "
+            "and malformed evidence fail closed."
+        ),
+    }
+
+
 def stress_execution_costs(round_trips, scenarios, *, initial_cash):
     """Stress fixed, sourced round trips with executable-side costs.
 
