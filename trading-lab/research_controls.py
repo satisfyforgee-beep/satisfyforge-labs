@@ -273,6 +273,317 @@ def journal_sourced_round_trips(engine):
     }
 
 
+def journal_sourced_execution_events(engine):
+    """Export verified filled events for multi-position cash replay.
+
+    Unlike the strict sequential round-trip bridge, this preserves chronological
+    scaling, overlapping symbols, partial exits, contract multipliers and
+    captured fees.  It never invents a closing mark: open inventory is reported
+    explicitly and prevents complete performance attribution.
+    """
+    rows = engine.orders()
+    events = []
+    blockers = []
+    seen = set()
+    positions = {}
+    multipliers = {}
+    previous_key = None
+
+    def block(reason, row=None):
+        blockers.append({
+            "reason": reason,
+            "client_id": row.get("client_id") if isinstance(row, dict) else None,
+        })
+
+    for row in rows:
+        if not isinstance(row, dict):
+            block("NON_MAPPING_JOURNAL_ROW")
+            break
+        event_id = row.get("client_id")
+        if not isinstance(event_id, str) or not event_id or event_id in seen:
+            block("MISSING_OR_DUPLICATE_CLIENT_ID", row)
+            break
+        seen.add(event_id)
+        if row.get("status") != "FILLED":
+            continue
+        try:
+            symbol = row["symbol"]
+            asset = row["asset"]
+            side = row["side"]
+            executed_at = utc(row["timestamp"])
+            quote_asof = utc(row["quote_asof"])
+            quantity = dec(row["quantity"])
+            multiplier = dec(row["multiplier"])
+            bid = dec(row["quote_bid"])
+            ask = dec(row["quote_ask"])
+            fill = dec(row["fill_price"])
+            captured_fee = dec(row["fee"])
+            source = row["quote_source"]
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            block("INCOMPLETE_FILLED_ORDER_EVIDENCE", row)
+            break
+        order_key = (executed_at, event_id)
+        if previous_key is not None and order_key <= previous_key:
+            block("NON_CHRONOLOGICAL_EVENT_ORDER", row)
+            break
+        previous_key = order_key
+        if not isinstance(symbol, str) or not symbol or asset not in {
+                "equity", "crypto", "option"} or side not in {"buy", "sell"}:
+            block("UNSUPPORTED_FILLED_ORDER", row)
+            break
+        if quantity <= 0 or multiplier <= 0 or captured_fee < 0:
+            block("INVALID_QUANTITY_MULTIPLIER_OR_FEE", row)
+            break
+        if bid <= 0 or ask <= 0 or bid > ask or quote_asof > executed_at \
+                or row.get("quote_delayed") not in (0, False) \
+                or not isinstance(source, str) or not source:
+            block("INVALID_EXECUTABLE_QUOTE_EVIDENCE", row)
+            break
+        if fill != (ask if side == "buy" else bid):
+            block("FILL_NOT_ON_EXECUTABLE_QUOTE_SIDE", row)
+            break
+
+        instrument = (symbol, asset)
+        if instrument in multipliers and multipliers[instrument] != multiplier:
+            block("INSTRUMENT_MULTIPLIER_CHANGED", row)
+            break
+        multipliers[instrument] = multiplier
+        held = positions.get(instrument, Decimal(0))
+        if side == "sell" and quantity > held:
+            block("EXIT_EXCEEDS_VERIFIED_LONG_INVENTORY", row)
+            break
+        positions[instrument] = (
+            held + quantity if side == "buy" else held - quantity
+        )
+        if positions[instrument] == 0:
+            del positions[instrument]
+        events.append({
+            "event_id": event_id,
+            "symbol": symbol,
+            "asset": asset,
+            "side": side,
+            "executed_at": executed_at.isoformat(),
+            "quantity": str(quantity),
+            "multiplier": str(multiplier),
+            "bid": str(bid),
+            "ask": str(ask),
+            "fill": str(fill),
+            "captured_fee": str(captured_fee),
+            "source": source,
+        })
+
+    if blockers:
+        status = "BLOCKED_UNSAFE_JOURNAL"
+        events = []
+        positions = {}
+    elif not events:
+        status = "NO_SOURCED_EXECUTION_EVENTS"
+    elif positions:
+        status = "READY_OPEN_POSITIONS_UNMARKED"
+    else:
+        status = "READY_CLOSED_BOOK"
+    open_positions = [
+        {
+            "symbol": symbol,
+            "asset": asset,
+            "quantity": str(quantity),
+            "multiplier": str(multipliers[(symbol, asset)]),
+        }
+        for (symbol, asset), quantity in sorted(positions.items())
+    ]
+    return {
+        "paper_only": True,
+        "broker_submit_allowed": False,
+        "status": status,
+        "event_count": len(events),
+        "events": events,
+        "open_positions": open_positions,
+        "blockers": blockers,
+        "warning": (
+            "Sourced fills only. Open positions remain unmarked; no return or "
+            "profit may be inferred until the fixed event sequence closes them."
+        ),
+    }
+
+
+def stress_execution_event_costs(events, scenarios, *, initial_cash):
+    """Replay a fixed sourced event sequence through one cash-only portfolio.
+
+    Supports overlapping long instruments, scaling and partial exits without
+    rerunning signals. Captured fixed fees are preserved; each scenario adds
+    caller-declared notional fees and symmetric adverse slippage. Performance
+    is reported only when all inventory is closed.
+    """
+    starting_cash = dec(initial_cash)
+    if starting_cash <= 0 or not isinstance(events, (list, tuple)) \
+            or not events or not isinstance(scenarios, (list, tuple)) \
+            or not scenarios:
+        raise ValueError("Events, scenarios, and positive cash are required")
+
+    required = {
+        "event_id", "symbol", "asset", "side", "executed_at", "quantity",
+        "multiplier", "bid", "ask", "fill", "captured_fee", "source",
+    }
+    parsed_events = []
+    seen_events = set()
+    previous_key = None
+    for row in events:
+        if not isinstance(row, dict) or set(row) != required:
+            raise ValueError("Exact sourced execution-event fields are required")
+        event_id, symbol, asset = row["event_id"], row["symbol"], row["asset"]
+        side, source = row["side"], row["source"]
+        if not all(isinstance(value, str) and value for value in (
+                event_id, symbol, asset, side, source)) \
+                or event_id in seen_events or asset not in {
+                    "equity", "crypto", "option"} \
+                or side not in {"buy", "sell"}:
+            raise ValueError("Invalid execution-event identity")
+        executed_at = utc(row["executed_at"])
+        key = (executed_at, event_id)
+        if previous_key is not None and key <= previous_key:
+            raise ValueError("Execution events must be strictly ordered")
+        previous_key = key
+        quantity, multiplier, bid, ask, fill, captured_fee = map(
+            dec, (
+                row["quantity"], row["multiplier"], row["bid"], row["ask"],
+                row["fill"], row["captured_fee"],
+            ),
+        )
+        if quantity <= 0 or multiplier <= 0 or captured_fee < 0 \
+                or min(bid, ask, fill) <= 0 or bid > ask \
+                or fill != (ask if side == "buy" else bid):
+            raise ValueError("Invalid executable execution-event evidence")
+        seen_events.add(event_id)
+        parsed_events.append({
+            "event_id": event_id,
+            "instrument": (symbol, asset),
+            "side": side,
+            "quantity": quantity,
+            "multiplier": multiplier,
+            "fill": fill,
+            "captured_fee": captured_fee,
+        })
+
+    parsed_scenarios = []
+    seen_scenarios = set()
+    for scenario in scenarios:
+        if not isinstance(scenario, dict) or set(scenario) != {
+                "name", "fee_bps", "slippage_bps"}:
+            raise ValueError("Exact cost scenario fields are required")
+        name = scenario["name"]
+        fee_bps = dec(scenario["fee_bps"])
+        slippage_bps = dec(scenario["slippage_bps"])
+        if not isinstance(name, str) or not name or name in seen_scenarios \
+                or min(fee_bps, slippage_bps) < 0 \
+                or max(fee_bps, slippage_bps) > 1000:
+            raise ValueError("Invalid or duplicate cost scenario")
+        seen_scenarios.add(name)
+        parsed_scenarios.append((name, fee_bps, slippage_bps))
+
+    results = []
+    for name, fee_bps, slippage_bps in parsed_scenarios:
+        cash = starting_cash
+        positions = {}
+        multipliers = {}
+        flat_peak = starting_cash
+        maximum_flat_drawdown = Decimal(0)
+        raw_cash_flow = Decimal(0)
+        captured_fees = Decimal(0)
+        added_execution_cost = Decimal(0)
+        processed = 0
+        status = "COMPLETE"
+        fee_fraction = fee_bps / Decimal(10000)
+        slip_fraction = slippage_bps / Decimal(10000)
+
+        for event in parsed_events:
+            instrument = event["instrument"]
+            multiplier = event["multiplier"]
+            if instrument in multipliers and multipliers[instrument] != multiplier:
+                status = "MULTIPLIER_MISMATCH"
+                break
+            multipliers[instrument] = multiplier
+            held = positions.get(instrument, Decimal(0))
+            quantity = event["quantity"]
+            if event["side"] == "sell" and quantity > held:
+                status = "INVENTORY_MISMATCH"
+                break
+            raw_notional = event["fill"] * quantity * multiplier
+            if event["side"] == "buy":
+                adjusted_notional = raw_notional * (Decimal(1) + slip_fraction)
+                scenario_fee = adjusted_notional * fee_fraction
+                debit = adjusted_notional + event["captured_fee"] + scenario_fee
+                if debit > cash:
+                    status = "INSUFFICIENT_CASH"
+                    break
+                cash -= debit
+                positions[instrument] = held + quantity
+                raw_cash_flow -= raw_notional
+                added_execution_cost += adjusted_notional - raw_notional + scenario_fee
+            else:
+                adjusted_notional = raw_notional * (Decimal(1) - slip_fraction)
+                scenario_fee = adjusted_notional * fee_fraction
+                cash += adjusted_notional - event["captured_fee"] - scenario_fee
+                remaining = held - quantity
+                if remaining:
+                    positions[instrument] = remaining
+                else:
+                    positions.pop(instrument, None)
+                raw_cash_flow += raw_notional
+                added_execution_cost += raw_notional - adjusted_notional + scenario_fee
+            captured_fees += event["captured_fee"]
+            processed += 1
+            if not positions:
+                flat_peak = max(flat_peak, cash)
+                maximum_flat_drawdown = max(
+                    maximum_flat_drawdown,
+                    Decimal(1) - cash / flat_peak,
+                )
+
+        if status == "COMPLETE" and positions:
+            status = "OPEN_POSITIONS_UNMARKED"
+        result = {
+            "name": name,
+            "status": status,
+            "requested_event_count": len(parsed_events),
+            "processed_event_count": processed,
+            "open_position_count": len(positions),
+            "fee_bps": str(fee_bps),
+            "slippage_bps": str(slippage_bps),
+            "broker_submit_allowed": False,
+        }
+        if status == "OPEN_POSITIONS_UNMARKED":
+            result.update({
+                "remaining_cash": str(cash),
+                "captured_fees": str(captured_fees),
+                "added_execution_cost": str(added_execution_cost),
+            })
+        elif status == "COMPLETE":
+            net_pnl = cash - starting_cash
+            result.update({
+                "final_cash": str(cash),
+                "gross_pnl_before_costs": str(raw_cash_flow),
+                "captured_fees": str(captured_fees),
+                "added_execution_cost": str(added_execution_cost),
+                "net_pnl": str(net_pnl),
+                "net_return": str(net_pnl / starting_cash),
+                "max_flat_book_drawdown": str(maximum_flat_drawdown),
+                "positive_after_costs": net_pnl > 0,
+            })
+        results.append(result)
+    return {
+        "paper_only": True,
+        "broker_submit_allowed": False,
+        "initial_cash": str(starting_cash),
+        "event_count": len(parsed_events),
+        "scenarios": results,
+        "warning": (
+            "Fixed sourced event replay only; open inventory is never marked. "
+            "Excludes market impact, queue position, unmodeled latency and "
+            "intratrade drawdown. Not a forecast or execution authority."
+        ),
+    }
+
+
 def stress_execution_costs(round_trips, scenarios, *, initial_cash):
     """Stress fixed, sourced round trips with executable-side costs.
 

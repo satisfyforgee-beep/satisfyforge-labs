@@ -2,8 +2,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from research_controls import (
-    compare_equity, journal_report, journal_sourced_round_trips,
-    rank_markets, risk_matched_hold, size_long, stress_execution_costs,
+    compare_equity, journal_report, journal_sourced_execution_events,
+    journal_sourced_round_trips, rank_markets, risk_matched_hold, size_long,
+    stress_execution_costs, stress_execution_event_costs,
 )
 
 class ResearchControlsTests(unittest.TestCase):
@@ -126,6 +127,131 @@ class ResearchControlsTests(unittest.TestCase):
                 self.assertEqual(exported["status"], "BLOCKED_UNSAFE_JOURNAL")
                 self.assertEqual(exported["round_trips"], [])
                 self.assertTrue(exported["blockers"])
+
+    def portfolio_rows(self):
+        rows = [
+            ("stock-entry", "AAA", "equity", "buy", "2", "1",
+             "99", "100", "100", "0"),
+            ("option-entry", "AAA261218C00100000", "option", "buy", "1", "100",
+             ".48", ".50", ".50", ".65"),
+            ("stock-partial", "AAA", "equity", "sell", "1", "1",
+             "104", "105", "104", "0"),
+            ("option-exit", "AAA261218C00100000", "option", "sell", "1", "100",
+             ".40", ".42", ".40", ".65"),
+            ("stock-exit", "AAA", "equity", "sell", "1", "1",
+             "105", "106", "105", "0"),
+        ]
+        result = []
+        start = datetime(2026, 1, 1, 14, 30, 10, tzinfo=timezone.utc)
+        for index, (client_id, symbol, asset, side, quantity, multiplier,
+                    bid, ask, fill, fee) in enumerate(rows):
+            executed = start + timedelta(minutes=index * 10)
+            quoted = executed - timedelta(seconds=5)
+            result.append(dict(
+                client_id=client_id, status="FILLED", symbol=symbol,
+                asset=asset, side=side, quantity=quantity,
+                multiplier=multiplier,
+                timestamp=executed.isoformat(),
+                quote_asof=quoted.isoformat(),
+                quote_bid=bid, quote_ask=ask, fill_price=fill, fee=fee,
+                quote_source="captured fixture", quote_delayed=0,
+            ))
+        return result
+
+    def event_export(self, rows):
+        class Engine:
+            def orders(self):
+                return rows
+        return journal_sourced_execution_events(Engine())
+
+    def test_portfolio_event_replay_handles_overlap_partial_exit_and_option_fee(self):
+        exported = self.event_export(self.portfolio_rows())
+        self.assertEqual(exported["status"], "READY_CLOSED_BOOK")
+        self.assertEqual(exported["event_count"], 5)
+        report = stress_execution_event_costs(
+            exported["events"],
+            [
+                dict(name="captured", fee_bps=0, slippage_bps=0),
+                dict(name="stressed", fee_bps=10, slippage_bps=25),
+            ],
+            initial_cash=500,
+        )
+        captured, stressed = report["scenarios"]
+        self.assertEqual(captured["status"], "COMPLETE")
+        self.assertEqual(Decimal(captured["gross_pnl_before_costs"]), Decimal("-1"))
+        self.assertEqual(Decimal(captured["captured_fees"]), Decimal("1.30"))
+        self.assertEqual(Decimal(captured["net_pnl"]), Decimal("-2.30"))
+        self.assertEqual(captured["processed_event_count"], 5)
+        self.assertLess(
+            Decimal(stressed["net_pnl"]), Decimal(captured["net_pnl"])
+        )
+        self.assertFalse(report["broker_submit_allowed"])
+
+    def test_portfolio_event_replay_never_marks_open_inventory(self):
+        exported = self.event_export(self.portfolio_rows()[:-1])
+        self.assertEqual(exported["status"], "READY_OPEN_POSITIONS_UNMARKED")
+        self.assertEqual(len(exported["open_positions"]), 1)
+        result = stress_execution_event_costs(
+            exported["events"],
+            [dict(name="captured", fee_bps=0, slippage_bps=0)],
+            initial_cash=500,
+        )["scenarios"][0]
+        self.assertEqual(result["status"], "OPEN_POSITIONS_UNMARKED")
+        self.assertNotIn("net_pnl", result)
+        self.assertNotIn("net_return", result)
+
+    def test_portfolio_event_export_fails_closed_on_bad_journal(self):
+        cases = []
+        oversell = self.portfolio_rows()
+        oversell[-1]["quantity"] = "2"
+        cases.append(oversell)
+        negative_fee = self.portfolio_rows()
+        negative_fee[0]["fee"] = "-1"
+        cases.append(negative_fee)
+        delayed = self.portfolio_rows()
+        delayed[0]["quote_delayed"] = 1
+        cases.append(delayed)
+        duplicate = self.portfolio_rows()
+        duplicate[1]["client_id"] = duplicate[0]["client_id"]
+        cases.append(duplicate)
+        out_of_order = self.portfolio_rows()
+        out_of_order[1]["timestamp"] = "2026-01-01T14:20:10Z"
+        out_of_order[1]["quote_asof"] = "2026-01-01T14:20:05Z"
+        cases.append(out_of_order)
+        for rows in cases:
+            with self.subTest(rows=rows):
+                exported = self.event_export(rows)
+                self.assertEqual(exported["status"], "BLOCKED_UNSAFE_JOURNAL")
+                self.assertEqual(exported["events"], [])
+                self.assertTrue(exported["blockers"])
+
+    def test_portfolio_event_stress_stops_on_cash_or_inventory_mismatch(self):
+        events = self.event_export(self.portfolio_rows())["events"]
+        cash = stress_execution_event_costs(
+            events,
+            [dict(name="too-small", fee_bps=0, slippage_bps=0)],
+            initial_cash=50,
+        )["scenarios"][0]
+        self.assertEqual(cash["status"], "INSUFFICIENT_CASH")
+        self.assertEqual(cash["processed_event_count"], 0)
+        self.assertNotIn("net_pnl", cash)
+
+        unmatched = stress_execution_event_costs(
+            [events[2]],
+            [dict(name="base", fee_bps=0, slippage_bps=0)],
+            initial_cash=500,
+        )["scenarios"][0]
+        self.assertEqual(unmatched["status"], "INVENTORY_MISMATCH")
+        self.assertNotIn("net_pnl", unmatched)
+
+        invalid = [dict(event) for event in events]
+        invalid[0]["fill"] = "99.50"
+        with self.assertRaisesRegex(ValueError, "executable"):
+            stress_execution_event_costs(
+                invalid,
+                [dict(name="base", fee_bps=0, slippage_bps=0)],
+                initial_cash=500,
+            )
 
     def cost_trades(self):
         return [
