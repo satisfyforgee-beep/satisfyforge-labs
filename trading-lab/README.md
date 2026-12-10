@@ -146,6 +146,17 @@ legacy rows without multipliers, malformed quotes, or unmatched exits. This
 prevents a synthetic close or understated option cost from becoming reported
 performance.
 
+For a real multi-position journal, `journal_sourced_execution_events` preserves
+the fixed chronological fill sequence, including overlapping long instruments,
+scaling, partial exits, contract multipliers and captured fees.
+`stress_execution_event_costs` replays that sequence through one cash pool
+under additional fee/slippage scenarios. It rejects duplicates, future or
+delayed quote evidence, executable-side mismatches, oversells, multiplier
+changes and insufficient cash. If any inventory remains open, the report
+returns `OPEN_POSITIONS_UNMARKED` and withholds P&L, return and drawdown rather
+than inventing a mark. Closed-book drawdown is computed only at verified flat
+inventory checkpoints.
+
 ## Important boundaries and roadmap
 
 1. No broker API keys in this public GitHub repository or test logs. Future
