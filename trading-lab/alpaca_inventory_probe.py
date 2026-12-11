@@ -15,6 +15,7 @@ import os
 import stat
 import sys
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -285,6 +286,110 @@ def audit_sanitized_journal(journal_path: Path, *, observed_at: datetime,
     return summary
 
 
+def summarize_sanitized_observation_history(
+        journal_path: Path, *, observed_at: datetime, max_age: timedelta,
+        max_gap: timedelta) -> dict:
+    """Summarize sampled inventory evidence without claiming continuous uptime."""
+    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+        raise ValueError("Observation time must include a timezone")
+    if max_age <= timedelta(0) or max_gap <= timedelta(0):
+        raise ValueError("Health age and gap limits must be positive")
+
+    records = _read_validated_journal(journal_path)
+    summary = {
+        "mode": "ALPACA_PAPER_SANITIZED_OBSERVATION_HEALTH",
+        "status": "EMPTY_JOURNAL",
+        "row_count": len(records),
+        "fenced_observation_count": 0,
+        "failed_observation_count": 0,
+        "blocked_observation_count": 0,
+        "review_required_observation_count": 0,
+        "observation_success_rate": None,
+        "first_captured_at": None,
+        "latest_captured_at": None,
+        "latest_age_seconds": None,
+        "max_observed_gap_seconds": None,
+        "max_age_seconds": int(max_age.total_seconds()),
+        "max_gap_seconds": int(max_gap.total_seconds()),
+        "latest_inventory_status": None,
+        "latest_cash_only_eligibility": None,
+        "sampled_observations_only": True,
+        "continuous_uptime_claimed": False,
+        "broker_order_submission_enabled": False,
+        "live_money_enabled": False,
+        "raw_provider_data_displayed": False,
+    }
+    if not records:
+        return summary
+
+    captures = []
+    for record in records:
+        report = record["report"]
+        if report["inventory_status"] == "FENCED":
+            summary["fenced_observation_count"] += 1
+            captures.append(datetime.fromisoformat(
+                report["captured_at"].replace("Z", "+00:00"),
+            ).astimezone(timezone.utc))
+        else:
+            summary["failed_observation_count"] += 1
+        if report["cash_only_eligibility"] == "BLOCKED":
+            summary["blocked_observation_count"] += 1
+        elif report["cash_only_eligibility"] == "REVIEW_REQUIRED":
+            summary["review_required_observation_count"] += 1
+
+    summary["observation_success_rate"] = format(
+        Decimal(summary["fenced_observation_count"]) / Decimal(len(records)),
+        ".6f",
+    )
+    if captures:
+        summary["first_captured_at"] = captures[0].isoformat()
+        summary["latest_captured_at"] = captures[-1].isoformat()
+        if len(captures) > 1:
+            gaps = [
+                int((current - previous).total_seconds())
+                for previous, current in zip(captures, captures[1:])
+            ]
+            summary["max_observed_gap_seconds"] = max(gaps)
+
+    latest = records[-1]["report"]
+    summary["latest_inventory_status"] = latest["inventory_status"]
+    summary["latest_cash_only_eligibility"] = latest["cash_only_eligibility"]
+    if latest["inventory_status"] != "FENCED":
+        summary["status"] = "LATEST_NOT_FENCED"
+        return summary
+
+    latest_capture = datetime.fromisoformat(
+        latest["captured_at"].replace("Z", "+00:00"),
+    ).astimezone(timezone.utc)
+    age = observed_at.astimezone(timezone.utc) - latest_capture
+    summary["latest_age_seconds"] = int(age.total_seconds())
+    if age < timedelta(0) or age > max_age:
+        summary["status"] = "STALE_LATEST"
+        return summary
+    if len(captures) < 2:
+        summary["status"] = "INSUFFICIENT_CAPTURE_EVIDENCE"
+        return summary
+    if summary["failed_observation_count"]:
+        summary["status"] = "OBSERVED_DEGRADED"
+        return summary
+    if summary["max_observed_gap_seconds"] > int(max_gap.total_seconds()):
+        summary["status"] = "SPARSE_CAPTURE_EVIDENCE"
+        return summary
+
+    eligibility = {
+        record["report"]["cash_only_eligibility"]
+        for record in records
+        if record["report"]["inventory_status"] == "FENCED"
+    }
+    if eligibility == {"BLOCKED"}:
+        summary["status"] = "OBSERVED_STABLE_FENCED_BLOCKED"
+    elif eligibility == {"REVIEW_REQUIRED"}:
+        summary["status"] = "OBSERVED_STABLE_FENCED_REVIEW_REQUIRED"
+    else:
+        summary["status"] = "OBSERVED_STABLE_MIXED_ELIGIBILITY"
+    return summary
+
+
 def append_sanitized_observation(report: dict, journal_path: Path) -> dict:
     """Durably append one deduplicated sanitized observation with mode 0600.
 
@@ -369,19 +474,43 @@ def main() -> int:
         help="Read and verify an existing sanitized journal without provider access",
     )
     parser.add_argument(
+        "--health-journal", type=Path,
+        help="Summarize sampled sanitized observations without claiming uptime",
+    )
+    parser.add_argument(
         "--max-age-seconds", type=int, default=1800,
         help="Maximum age for a fenced journal capture during read-only audit",
     )
+    parser.add_argument(
+        "--max-gap-seconds", type=int, default=108000,
+        help="Largest acceptable gap between sampled health observations",
+    )
     args = parser.parse_args()
-    if args.audit_journal is not None:
-        if args.network or args.keychain or args.journal is not None:
-            parser.error("--audit-journal cannot be combined with capture options")
-        audit = audit_sanitized_journal(
-            args.audit_journal,
-            observed_at=datetime.now(timezone.utc),
-            max_age=timedelta(seconds=args.max_age_seconds),
-        )
-        print(json.dumps({"audit": audit}, indent=2))
+    read_only_journals = sum(
+        path is not None for path in (args.audit_journal, args.health_journal)
+    )
+    if read_only_journals:
+        if read_only_journals != 1 or args.network or args.keychain \
+                or args.journal is not None:
+            parser.error(
+                "Choose exactly one read-only journal mode without capture options",
+            )
+        now = datetime.now(timezone.utc)
+        if args.audit_journal is not None:
+            audit = audit_sanitized_journal(
+                args.audit_journal,
+                observed_at=now,
+                max_age=timedelta(seconds=args.max_age_seconds),
+            )
+            print(json.dumps({"audit": audit}, indent=2))
+        else:
+            health = summarize_sanitized_observation_history(
+                args.health_journal,
+                observed_at=now,
+                max_age=timedelta(seconds=args.max_age_seconds),
+                max_gap=timedelta(seconds=args.max_gap_seconds),
+            )
+            print(json.dumps({"health": health}, indent=2))
         return 0
     report = check_alpaca_inventory(
         network=args.network,

@@ -12,6 +12,7 @@ from alpaca_inventory_probe import (
     append_sanitized_observation,
     audit_sanitized_journal,
     check_alpaca_inventory,
+    summarize_sanitized_observation_history,
 )
 
 
@@ -373,6 +374,125 @@ class AlpacaInventoryProbeTests(unittest.TestCase):
                     malformed, observed_at=self.START,
                     max_age=timedelta(minutes=30),
                 )
+
+    def test_observation_health_reports_sampled_stability_without_uptime_claim(self):
+        def fenced(at, eligibility="BLOCKED"):
+            return {
+                **check_alpaca_inventory(network=False),
+                "network_attempted": True,
+                "inventory_status": "FENCED",
+                "cash_only_eligibility": eligibility,
+                "position_count": 0,
+                "open_order_count": 0,
+                "captured_at": at.isoformat(),
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            append_sanitized_observation(fenced(self.START), journal)
+            append_sanitized_observation(
+                fenced(self.START + timedelta(days=1)), journal,
+            )
+            result = summarize_sanitized_observation_history(
+                journal,
+                observed_at=self.START + timedelta(days=1, minutes=5),
+                max_age=timedelta(minutes=30),
+                max_gap=timedelta(hours=25),
+            )
+            self.assertEqual(
+                result["status"], "OBSERVED_STABLE_FENCED_BLOCKED",
+            )
+            self.assertEqual(result["fenced_observation_count"], 2)
+            self.assertEqual(result["observation_success_rate"], "1.000000")
+            self.assertEqual(result["max_observed_gap_seconds"], 86400)
+            self.assertTrue(result["sampled_observations_only"])
+            self.assertFalse(result["continuous_uptime_claimed"])
+            self.assertFalse(result["broker_order_submission_enabled"])
+
+    def test_observation_health_fails_closed_on_degradation_and_sparse_samples(self):
+        def fenced(at):
+            return {
+                **check_alpaca_inventory(network=False),
+                "network_attempted": True,
+                "inventory_status": "FENCED",
+                "cash_only_eligibility": "REVIEW_REQUIRED",
+                "position_count": 0,
+                "open_order_count": 0,
+                "captured_at": at.isoformat(),
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            degraded = os.path.join(directory, "degraded.jsonl")
+            append_sanitized_observation(fenced(self.START), degraded)
+            append_sanitized_observation(
+                check_alpaca_inventory(network=False), degraded,
+            )
+            append_sanitized_observation(
+                fenced(self.START + timedelta(hours=1)), degraded,
+            )
+            result = summarize_sanitized_observation_history(
+                degraded,
+                observed_at=self.START + timedelta(hours=1, minutes=5),
+                max_age=timedelta(minutes=30),
+                max_gap=timedelta(hours=2),
+            )
+            self.assertEqual(result["status"], "OBSERVED_DEGRADED")
+            self.assertEqual(result["failed_observation_count"], 1)
+            self.assertEqual(result["observation_success_rate"], "0.666667")
+
+            sparse = os.path.join(directory, "sparse.jsonl")
+            append_sanitized_observation(fenced(self.START), sparse)
+            append_sanitized_observation(
+                fenced(self.START + timedelta(days=2)), sparse,
+            )
+            result = summarize_sanitized_observation_history(
+                sparse,
+                observed_at=self.START + timedelta(days=2, minutes=5),
+                max_age=timedelta(minutes=30),
+                max_gap=timedelta(hours=25),
+            )
+            self.assertEqual(result["status"], "SPARSE_CAPTURE_EVIDENCE")
+
+    def test_observation_health_distinguishes_latest_failure_and_staleness(self):
+        fenced = {
+            **check_alpaca_inventory(network=False),
+            "network_attempted": True,
+            "inventory_status": "FENCED",
+            "cash_only_eligibility": "REVIEW_REQUIRED",
+            "position_count": 0,
+            "open_order_count": 0,
+            "captured_at": self.START.isoformat(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            append_sanitized_observation(fenced, journal)
+            insufficient = summarize_sanitized_observation_history(
+                journal,
+                observed_at=self.START + timedelta(minutes=5),
+                max_age=timedelta(minutes=30),
+                max_gap=timedelta(hours=1),
+            )
+            self.assertEqual(
+                insufficient["status"], "INSUFFICIENT_CAPTURE_EVIDENCE",
+            )
+            stale = summarize_sanitized_observation_history(
+                journal,
+                observed_at=self.START + timedelta(hours=2),
+                max_age=timedelta(minutes=30),
+                max_gap=timedelta(hours=1),
+            )
+            self.assertEqual(stale["status"], "STALE_LATEST")
+
+            append_sanitized_observation(
+                check_alpaca_inventory(network=False), journal,
+            )
+            latest = summarize_sanitized_observation_history(
+                journal,
+                observed_at=self.START + timedelta(minutes=6),
+                max_age=timedelta(minutes=30),
+                max_gap=timedelta(hours=1),
+            )
+            self.assertEqual(latest["status"], "LATEST_NOT_FENCED")
 
     def test_journal_audit_future_capture_is_stale_without_network(self):
         future = {
