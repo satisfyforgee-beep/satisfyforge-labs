@@ -105,6 +105,9 @@ python3 trading-lab/alpaca_inventory_probe.py --network --keychain \
   --journal /private/path/alpaca-inventory-sanitized.jsonl
 python3 trading-lab/alpaca_inventory_probe.py \
   --audit-journal /private/path/alpaca-inventory-sanitized.jsonl
+python3 trading-lab/alpaca_inventory_probe.py \
+  --health-journal /private/path/alpaca-inventory-sanitized.jsonl \
+  --max-age-seconds 1800 --max-gap-seconds 108000
 ```
 
 `--journal` is optional and never stores raw provider bodies. It validates the
@@ -119,6 +122,13 @@ shared lock, rejects duplicates and non-monotonic captures, and classifies only
 the latest row as `FRESH_FENCED`, `STALE_FENCED`, `LATEST_NOT_FENCED`, or
 `EMPTY_JOURNAL`. Even a fresh fenced result keeps broker submission and live
 money hard-disabled; it is evidence for operator review, never order authority.
+
+`--health-journal` adds a longitudinal, read-only summary of those sampled
+observations. It reports fenced and failed sample counts, the observed success
+rate, latest age, largest observed gap, and eligibility mix. It fails closed on
+a failed latest row, stale evidence, prior failures, or sparse sampling. A clean
+summary is explicitly `sampled_observations_only` and never claims continuous
+provider uptime; blocked cash-only eligibility remains blocked.
 
 ## Offline research evidence controls
 
