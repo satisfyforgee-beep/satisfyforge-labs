@@ -47,6 +47,37 @@ _ELIGIBILITY_STATES = {"UNKNOWN", "BLOCKED", "REVIEW_REQUIRED"}
 _AUDIT_STATES = {
     "FRESH_FENCED", "STALE_FENCED", "LATEST_NOT_FENCED", "EMPTY_JOURNAL",
 }
+_HEALTH_STATES = {
+    "EMPTY_JOURNAL", "LATEST_NOT_FENCED", "STALE_LATEST",
+    "INSUFFICIENT_CAPTURE_EVIDENCE", "OBSERVED_DEGRADED",
+    "SPARSE_CAPTURE_EVIDENCE", "OBSERVED_STABLE_FENCED_BLOCKED",
+    "OBSERVED_STABLE_FENCED_REVIEW_REQUIRED",
+    "OBSERVED_STABLE_MIXED_ELIGIBILITY",
+}
+_HEALTH_ALERT_SEVERITY = {
+    "EMPTY_JOURNAL": "WARNING",
+    "LATEST_NOT_FENCED": "CRITICAL",
+    "STALE_LATEST": "CRITICAL",
+    "INSUFFICIENT_CAPTURE_EVIDENCE": "WARNING",
+    "OBSERVED_DEGRADED": "CRITICAL",
+    "SPARSE_CAPTURE_EVIDENCE": "WARNING",
+    "OBSERVED_STABLE_FENCED_BLOCKED": "BLOCKER",
+    "OBSERVED_STABLE_FENCED_REVIEW_REQUIRED": "WARNING",
+    "OBSERVED_STABLE_MIXED_ELIGIBILITY": "WARNING",
+}
+_HEALTH_ALERT_REASON = {
+    "EMPTY_JOURNAL": "NO_PROVIDER_OBSERVATIONS",
+    "LATEST_NOT_FENCED": "LATEST_PROVIDER_CAPTURE_FAILED",
+    "STALE_LATEST": "LATEST_PROVIDER_CAPTURE_STALE",
+    "INSUFFICIENT_CAPTURE_EVIDENCE": "INSUFFICIENT_SAMPLED_EVIDENCE",
+    "OBSERVED_DEGRADED": "SAMPLED_PROVIDER_CAPTURE_DEGRADED",
+    "SPARSE_CAPTURE_EVIDENCE": "SAMPLED_PROVIDER_CAPTURE_GAPS",
+    "OBSERVED_STABLE_FENCED_BLOCKED": "CASH_ONLY_ELIGIBILITY_BLOCKED",
+    "OBSERVED_STABLE_FENCED_REVIEW_REQUIRED":
+        "CASH_ONLY_ELIGIBILITY_REVIEW_REQUIRED",
+    "OBSERVED_STABLE_MIXED_ELIGIBILITY":
+        "CASH_ONLY_ELIGIBILITY_INCONSISTENT",
+}
 
 
 def _base_report(*, network_attempted: bool, keychain_opted_in: bool) -> dict:
@@ -390,6 +421,79 @@ def summarize_sanitized_observation_history(
     return summary
 
 
+def build_provider_health_alert(health: dict) -> dict:
+    """Build a non-transmitting, deduplicable alert decision from health evidence.
+
+    The decision is intentionally inert: it neither sends a notification nor
+    changes broker state.  A stable key lets a separate, explicitly approved
+    delivery path suppress repeated reports of the same unresolved condition.
+    """
+    if not isinstance(health, dict):
+        raise ValueError("Provider health summary must be a mapping")
+    required = {
+        "mode", "status", "latest_inventory_status",
+        "latest_cash_only_eligibility", "sampled_observations_only",
+        "continuous_uptime_claimed", "broker_order_submission_enabled",
+        "live_money_enabled", "raw_provider_data_displayed",
+    }
+    if not required.issubset(health):
+        raise ValueError("Provider health summary is missing required fields")
+    if health["mode"] != "ALPACA_PAPER_SANITIZED_OBSERVATION_HEALTH":
+        raise ValueError("Unexpected provider health mode")
+    status = health["status"]
+    if status not in _HEALTH_STATES:
+        raise ValueError("Unexpected provider health status")
+    inventory = health["latest_inventory_status"]
+    eligibility = health["latest_cash_only_eligibility"]
+    if status == "EMPTY_JOURNAL":
+        if inventory is not None or eligibility is not None:
+            raise ValueError("Empty health cannot carry latest evidence")
+    elif status == "LATEST_NOT_FENCED":
+        if inventory in (None, "FENCED") or eligibility != "UNKNOWN":
+            raise ValueError("Latest failure requires unfenced evidence")
+    else:
+        if inventory != "FENCED" or eligibility not in {
+                "BLOCKED", "REVIEW_REQUIRED"}:
+            raise ValueError("Observed health requires fenced eligibility evidence")
+    if status == "OBSERVED_STABLE_FENCED_BLOCKED" \
+            and eligibility != "BLOCKED":
+        raise ValueError("Blocked health requires blocked eligibility")
+    if status == "OBSERVED_STABLE_FENCED_REVIEW_REQUIRED" \
+            and eligibility != "REVIEW_REQUIRED":
+        raise ValueError("Review health requires review eligibility")
+    if health["sampled_observations_only"] is not True \
+            or health["continuous_uptime_claimed"] is not False:
+        raise ValueError("Provider health must remain sampled evidence")
+    for field in (
+            "broker_order_submission_enabled", "live_money_enabled",
+            "raw_provider_data_displayed"):
+        if health[field] is not False:
+            raise ValueError("Unsafe provider health cannot produce an alert")
+
+    evidence = {
+        "status": status,
+        "latest_inventory_status": health["latest_inventory_status"],
+        "latest_cash_only_eligibility":
+            health["latest_cash_only_eligibility"],
+    }
+    canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
+    return {
+        "mode": "ALPACA_PAPER_PROVIDER_HEALTH_ALERT_DECISION",
+        "severity": _HEALTH_ALERT_SEVERITY[status],
+        "reason": _HEALTH_ALERT_REASON[status],
+        "health_status": status,
+        "deduplication_key": "sha256:" + hashlib.sha256(
+            canonical.encode("utf-8"),
+        ).hexdigest(),
+        "action": "KEEP_BROKER_ORDERS_DISABLED",
+        "notification_delivery_authorized": False,
+        "notification_sent": False,
+        "broker_order_submission_enabled": False,
+        "live_money_enabled": False,
+        "raw_provider_data_displayed": False,
+    }
+
+
 def append_sanitized_observation(report: dict, journal_path: Path) -> dict:
     """Durably append one deduplicated sanitized observation with mode 0600.
 
@@ -478,6 +582,10 @@ def main() -> int:
         help="Summarize sampled sanitized observations without claiming uptime",
     )
     parser.add_argument(
+        "--alert-journal", type=Path,
+        help="Build an inert deduplicable alert decision from sampled evidence",
+    )
+    parser.add_argument(
         "--max-age-seconds", type=int, default=1800,
         help="Maximum age for a fenced journal capture during read-only audit",
     )
@@ -487,7 +595,9 @@ def main() -> int:
     )
     args = parser.parse_args()
     read_only_journals = sum(
-        path is not None for path in (args.audit_journal, args.health_journal)
+        path is not None for path in (
+            args.audit_journal, args.health_journal, args.alert_journal,
+        )
     )
     if read_only_journals:
         if read_only_journals != 1 or args.network or args.keychain \
@@ -504,13 +614,20 @@ def main() -> int:
             )
             print(json.dumps({"audit": audit}, indent=2))
         else:
+            journal = (
+                args.health_journal
+                if args.health_journal is not None else args.alert_journal
+            )
             health = summarize_sanitized_observation_history(
-                args.health_journal,
+                journal,
                 observed_at=now,
                 max_age=timedelta(seconds=args.max_age_seconds),
                 max_gap=timedelta(seconds=args.max_gap_seconds),
             )
-            print(json.dumps({"health": health}, indent=2))
+            output = {"health": health}
+            if args.alert_journal is not None:
+                output["alert"] = build_provider_health_alert(health)
+            print(json.dumps(output, indent=2))
         return 0
     report = check_alpaca_inventory(
         network=args.network,
