@@ -11,6 +11,7 @@ from unittest import mock
 from alpaca_inventory_probe import (
     append_sanitized_observation,
     audit_sanitized_journal,
+    build_provider_health_alert,
     check_alpaca_inventory,
     summarize_sanitized_observation_history,
 )
@@ -493,6 +494,102 @@ class AlpacaInventoryProbeTests(unittest.TestCase):
                 max_gap=timedelta(hours=1),
             )
             self.assertEqual(latest["status"], "LATEST_NOT_FENCED")
+
+    def test_provider_health_alert_blocks_without_sending_and_deduplicates(self):
+        def fenced(at):
+            return {
+                **check_alpaca_inventory(network=False),
+                "network_attempted": True,
+                "inventory_status": "FENCED",
+                "cash_only_eligibility": "BLOCKED",
+                "position_count": 0,
+                "open_order_count": 0,
+                "captured_at": at.isoformat(),
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "inventory.jsonl")
+            append_sanitized_observation(fenced(self.START), journal)
+            append_sanitized_observation(
+                fenced(self.START + timedelta(hours=1)), journal,
+            )
+            health = summarize_sanitized_observation_history(
+                journal,
+                observed_at=self.START + timedelta(hours=1, minutes=5),
+                max_age=timedelta(minutes=30),
+                max_gap=timedelta(hours=2),
+            )
+            first = build_provider_health_alert(health)
+            repeated = build_provider_health_alert({**health, "row_count": 999})
+
+        self.assertEqual(first["severity"], "BLOCKER")
+        self.assertEqual(first["reason"], "CASH_ONLY_ELIGIBILITY_BLOCKED")
+        self.assertEqual(first["deduplication_key"], repeated["deduplication_key"])
+        self.assertEqual(first["action"], "KEEP_BROKER_ORDERS_DISABLED")
+        self.assertFalse(first["notification_delivery_authorized"])
+        self.assertFalse(first["notification_sent"])
+        self.assertFalse(first["broker_order_submission_enabled"])
+        self.assertFalse(first["live_money_enabled"])
+
+    def test_provider_health_alert_escalates_failures_and_warns_on_gaps(self):
+        base = {
+            "mode": "ALPACA_PAPER_SANITIZED_OBSERVATION_HEALTH",
+            "status": "OBSERVED_DEGRADED",
+            "latest_inventory_status": "FENCED",
+            "latest_cash_only_eligibility": "REVIEW_REQUIRED",
+            "sampled_observations_only": True,
+            "continuous_uptime_claimed": False,
+            "broker_order_submission_enabled": False,
+            "live_money_enabled": False,
+            "raw_provider_data_displayed": False,
+        }
+        critical = (
+            {**base, "status": "LATEST_NOT_FENCED",
+             "latest_inventory_status": "NETWORK_ERROR",
+             "latest_cash_only_eligibility": "UNKNOWN"},
+            {**base, "status": "STALE_LATEST"},
+            {**base, "status": "OBSERVED_DEGRADED"},
+        )
+        for health in critical:
+            with self.subTest(status=health["status"]):
+                decision = build_provider_health_alert(health)
+                self.assertEqual(decision["severity"], "CRITICAL")
+        warnings = (
+            {**base, "status": "EMPTY_JOURNAL",
+             "latest_inventory_status": None,
+             "latest_cash_only_eligibility": None},
+            {**base, "status": "INSUFFICIENT_CAPTURE_EVIDENCE"},
+            {**base, "status": "SPARSE_CAPTURE_EVIDENCE"},
+        )
+        for health in warnings:
+            with self.subTest(status=health["status"]):
+                decision = build_provider_health_alert(health)
+                self.assertEqual(decision["severity"], "WARNING")
+
+    def test_provider_health_alert_rejects_malformed_or_unsafe_input(self):
+        health = {
+            "mode": "ALPACA_PAPER_SANITIZED_OBSERVATION_HEALTH",
+            "status": "EMPTY_JOURNAL",
+            "latest_inventory_status": None,
+            "latest_cash_only_eligibility": None,
+            "sampled_observations_only": True,
+            "continuous_uptime_claimed": False,
+            "broker_order_submission_enabled": False,
+            "live_money_enabled": False,
+            "raw_provider_data_displayed": False,
+        }
+        for unsafe in (
+                None,
+                {key: value for key, value in health.items() if key != "status"},
+                {**health, "status": "UNRECOGNIZED"},
+                {**health, "status": "OBSERVED_STABLE_FENCED_BLOCKED",
+                 "latest_inventory_status": "FENCED",
+                 "latest_cash_only_eligibility": "REVIEW_REQUIRED"},
+                {**health, "broker_order_submission_enabled": True},
+                {**health, "continuous_uptime_claimed": True}):
+            with self.subTest(unsafe=unsafe):
+                with self.assertRaises(ValueError):
+                    build_provider_health_alert(unsafe)
 
     def test_journal_audit_future_capture_is_stale_without_network(self):
         future = {
