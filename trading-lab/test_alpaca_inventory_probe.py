@@ -13,6 +13,7 @@ from alpaca_inventory_probe import (
     audit_sanitized_journal,
     build_provider_health_alert,
     check_alpaca_inventory,
+    record_provider_health_alert_decision,
     summarize_sanitized_observation_history,
 )
 
@@ -590,6 +591,148 @@ class AlpacaInventoryProbeTests(unittest.TestCase):
             with self.subTest(unsafe=unsafe):
                 with self.assertRaises(ValueError):
                     build_provider_health_alert(unsafe)
+
+    def test_alert_decision_journal_records_once_and_suppresses_duplicate(self):
+        health = {
+            "mode": "ALPACA_PAPER_SANITIZED_OBSERVATION_HEALTH",
+            "status": "OBSERVED_STABLE_FENCED_BLOCKED",
+            "latest_inventory_status": "FENCED",
+            "latest_cash_only_eligibility": "BLOCKED",
+            "sampled_observations_only": True,
+            "continuous_uptime_claimed": False,
+            "broker_order_submission_enabled": False,
+            "live_money_enabled": False,
+            "raw_provider_data_displayed": False,
+        }
+        alert = build_provider_health_alert(health)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "alerts.jsonl")
+            first = record_provider_health_alert_decision(
+                alert, journal, observed_at=self.START,
+            )
+            repeat = record_provider_health_alert_decision(
+                alert, journal,
+                observed_at=self.START + timedelta(minutes=1),
+            )
+            with open(journal, encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle]
+
+            self.assertEqual(first["status"], "NEW_TRANSITION_RECORDED")
+            self.assertEqual(repeat["status"], "DUPLICATE_SUPPRESSED")
+            self.assertEqual(first["decision_id"], repeat["decision_id"])
+            self.assertFalse(first["notification_sent"])
+            self.assertFalse(repeat["notification_sent"])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(stat.S_IMODE(os.stat(journal).st_mode), 0o600)
+            self.assertNotIn("account", json.dumps(rows).lower())
+
+    def test_alert_decision_journal_records_changes_and_recurrence(self):
+        base = {
+            "mode": "ALPACA_PAPER_SANITIZED_OBSERVATION_HEALTH",
+            "status": "OBSERVED_STABLE_FENCED_BLOCKED",
+            "latest_inventory_status": "FENCED",
+            "latest_cash_only_eligibility": "BLOCKED",
+            "sampled_observations_only": True,
+            "continuous_uptime_claimed": False,
+            "broker_order_submission_enabled": False,
+            "live_money_enabled": False,
+            "raw_provider_data_displayed": False,
+        }
+        blocked = build_provider_health_alert(base)
+        review = build_provider_health_alert({
+            **base,
+            "status": "OBSERVED_STABLE_FENCED_REVIEW_REQUIRED",
+            "latest_cash_only_eligibility": "REVIEW_REQUIRED",
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "alerts.jsonl")
+            results = [
+                record_provider_health_alert_decision(
+                    blocked, journal, observed_at=self.START,
+                ),
+                record_provider_health_alert_decision(
+                    review, journal,
+                    observed_at=self.START + timedelta(minutes=1),
+                ),
+                record_provider_health_alert_decision(
+                    blocked, journal,
+                    observed_at=self.START + timedelta(minutes=2),
+                ),
+            ]
+            with open(journal, encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle]
+
+        self.assertEqual(
+            [result["status"] for result in results],
+            ["NEW_TRANSITION_RECORDED"] * 3,
+        )
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(
+            rows[0]["alert"]["deduplication_key"],
+            rows[2]["alert"]["deduplication_key"],
+        )
+        self.assertNotEqual(
+            rows[0]["alert"]["deduplication_key"],
+            rows[1]["alert"]["deduplication_key"],
+        )
+
+    def test_alert_decision_journal_rejects_unsafe_or_tampered_state(self):
+        health = {
+            "mode": "ALPACA_PAPER_SANITIZED_OBSERVATION_HEALTH",
+            "status": "EMPTY_JOURNAL",
+            "latest_inventory_status": None,
+            "latest_cash_only_eligibility": None,
+            "sampled_observations_only": True,
+            "continuous_uptime_claimed": False,
+            "broker_order_submission_enabled": False,
+            "live_money_enabled": False,
+            "raw_provider_data_displayed": False,
+        }
+        alert = build_provider_health_alert(health)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = os.path.join(directory, "alerts.jsonl")
+            with self.assertRaises(ValueError):
+                record_provider_health_alert_decision(
+                    {**alert, "notification_sent": True},
+                    journal, observed_at=self.START,
+                )
+            with self.assertRaises(ValueError):
+                record_provider_health_alert_decision(
+                    alert, journal, observed_at=self.START.replace(tzinfo=None),
+                )
+
+            target = os.path.join(directory, "target.jsonl")
+            link = os.path.join(directory, "link.jsonl")
+            with open(target, "w", encoding="utf-8"):
+                pass
+            os.chmod(target, 0o600)
+            os.symlink(target, link)
+            with self.assertRaises(ValueError):
+                record_provider_health_alert_decision(
+                    alert, link, observed_at=self.START,
+                )
+
+            record_provider_health_alert_decision(
+                alert, journal, observed_at=self.START,
+            )
+            os.chmod(journal, 0o644)
+            with self.assertRaises(ValueError):
+                record_provider_health_alert_decision(
+                    alert, journal,
+                    observed_at=self.START + timedelta(minutes=1),
+                )
+            os.chmod(journal, 0o600)
+            with open(journal, "r+", encoding="utf-8") as handle:
+                row = json.loads(handle.readline())
+                row["decision_id"] = "sha256:" + ("0" * 64)
+                handle.seek(0)
+                handle.write(json.dumps(row) + "\n")
+                handle.truncate()
+            with self.assertRaises(ValueError):
+                record_provider_health_alert_decision(
+                    alert, journal,
+                    observed_at=self.START + timedelta(minutes=1),
+                )
 
     def test_journal_audit_future_capture_is_stale_without_network(self):
         future = {

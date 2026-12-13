@@ -494,6 +494,150 @@ def build_provider_health_alert(health: dict) -> dict:
     }
 
 
+def _validated_provider_health_alert(alert: dict) -> dict:
+    fields = {
+        "mode", "severity", "reason", "health_status",
+        "deduplication_key", "action", "notification_delivery_authorized",
+        "notification_sent", "broker_order_submission_enabled",
+        "live_money_enabled", "raw_provider_data_displayed",
+    }
+    if not isinstance(alert, dict) or set(alert) != fields:
+        raise ValueError("Exact provider health alert fields are required")
+    status = alert["health_status"]
+    if status not in _HEALTH_STATES:
+        raise ValueError("Unexpected provider health alert status")
+    if alert["mode"] != "ALPACA_PAPER_PROVIDER_HEALTH_ALERT_DECISION" \
+            or alert["severity"] != _HEALTH_ALERT_SEVERITY[status] \
+            or alert["reason"] != _HEALTH_ALERT_REASON[status] \
+            or alert["action"] != "KEEP_BROKER_ORDERS_DISABLED":
+        raise ValueError("Provider health alert classification is inconsistent")
+    key = alert["deduplication_key"]
+    if not isinstance(key, str) or not key.startswith("sha256:") \
+            or len(key) != 71:
+        raise ValueError("Provider health alert deduplication key is invalid")
+    try:
+        int(key[7:], 16)
+    except ValueError as exc:
+        raise ValueError(
+            "Provider health alert deduplication key is invalid",
+        ) from exc
+    for field in (
+            "notification_delivery_authorized", "notification_sent",
+            "broker_order_submission_enabled", "live_money_enabled",
+            "raw_provider_data_displayed"):
+        if alert[field] is not False:
+            raise ValueError("Unsafe provider health alert cannot be recorded")
+    return dict(alert)
+
+
+def record_provider_health_alert_decision(
+        alert: dict, journal_path: Path, *, observed_at: datetime) -> dict:
+    """Record only alert-state transitions in a locked private local journal."""
+    sanitized = _validated_provider_health_alert(alert)
+    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+        raise ValueError("Alert observation time must include a timezone")
+    observed = observed_at.astimezone(timezone.utc).isoformat()
+    path = Path(journal_path)
+    if not path.name or not path.parent.is_dir() or path.is_symlink():
+        raise ValueError("Alert journal requires a safe path")
+    canonical = json.dumps(sanitized, sort_keys=True, separators=(",", ":"))
+    decision_id = "sha256:" + hashlib.sha256(
+        (observed + "\n" + canonical).encode("utf-8"),
+    ).hexdigest()
+    record = {
+        "decision_id": decision_id,
+        "observed_at": observed,
+        "alert": sanitized,
+    }
+
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise ValueError("Alert journal could not be opened safely") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("Alert journal must be a private regular file")
+        with os.fdopen(descriptor, "r+", encoding="utf-8") as journal:
+            descriptor = -1
+            fcntl.flock(journal.fileno(), fcntl.LOCK_EX)
+            journal.seek(0)
+            previous = None
+            previous_time = None
+            for number, line in enumerate(journal, start=1):
+                try:
+                    candidate = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Malformed alert journal row {number}",
+                    ) from exc
+                if not isinstance(candidate, dict) or set(candidate) != {
+                        "decision_id", "observed_at", "alert"}:
+                    raise ValueError(f"Malformed alert journal row {number}")
+                prior_alert = _validated_provider_health_alert(
+                    candidate["alert"],
+                )
+                try:
+                    prior_time = datetime.fromisoformat(
+                        candidate["observed_at"].replace("Z", "+00:00"),
+                    )
+                except (AttributeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Malformed alert journal time at row {number}",
+                    ) from exc
+                if prior_time.tzinfo is None or prior_time.utcoffset() is None:
+                    raise ValueError(
+                        f"Malformed alert journal time at row {number}",
+                    )
+                prior_time = prior_time.astimezone(timezone.utc)
+                if previous_time is not None and prior_time <= previous_time:
+                    raise ValueError(
+                        f"Non-monotonic alert journal time at row {number}",
+                    )
+                prior_observed = prior_time.isoformat()
+                prior_canonical = json.dumps(
+                    prior_alert, sort_keys=True, separators=(",", ":"),
+                )
+                expected = "sha256:" + hashlib.sha256(
+                    (prior_observed + "\n" + prior_canonical).encode("utf-8"),
+                ).hexdigest()
+                if candidate["decision_id"] != expected:
+                    raise ValueError(
+                        f"Alert journal hash mismatch at row {number}",
+                    )
+                previous = candidate
+                previous_time = prior_time
+
+            if previous_time is not None \
+                    and observed_at.astimezone(timezone.utc) <= previous_time:
+                raise ValueError("Alert observation time must be monotonic")
+            if previous is not None and previous["alert"][
+                    "deduplication_key"] == sanitized["deduplication_key"]:
+                return {
+                    "status": "DUPLICATE_SUPPRESSED",
+                    "decision_id": previous["decision_id"],
+                    "deduplication_key": sanitized["deduplication_key"],
+                    "notification_sent": False,
+                }
+
+            journal.seek(0, os.SEEK_END)
+            journal.write(json.dumps(record, sort_keys=True) + "\n")
+            journal.flush()
+            os.fsync(journal.fileno())
+            return {
+                "status": "NEW_TRANSITION_RECORDED",
+                "decision_id": decision_id,
+                "deduplication_key": sanitized["deduplication_key"],
+                "notification_sent": False,
+            }
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 def append_sanitized_observation(report: dict, journal_path: Path) -> dict:
     """Durably append one deduplicated sanitized observation with mode 0600.
 
@@ -586,6 +730,10 @@ def main() -> int:
         help="Build an inert deduplicable alert decision from sampled evidence",
     )
     parser.add_argument(
+        "--alert-decision-journal", type=Path,
+        help="With --alert-journal, record only private alert-state transitions",
+    )
+    parser.add_argument(
         "--max-age-seconds", type=int, default=1800,
         help="Maximum age for a fenced journal capture during read-only audit",
     )
@@ -594,6 +742,9 @@ def main() -> int:
         help="Largest acceptable gap between sampled health observations",
     )
     args = parser.parse_args()
+    if args.alert_decision_journal is not None \
+            and args.alert_journal is None:
+        parser.error("--alert-decision-journal requires --alert-journal")
     read_only_journals = sum(
         path is not None for path in (
             args.audit_journal, args.health_journal, args.alert_journal,
@@ -627,6 +778,14 @@ def main() -> int:
             output = {"health": health}
             if args.alert_journal is not None:
                 output["alert"] = build_provider_health_alert(health)
+                if args.alert_decision_journal is not None:
+                    output["alert_decision_journal"] = (
+                        record_provider_health_alert_decision(
+                            output["alert"],
+                            args.alert_decision_journal,
+                            observed_at=now,
+                        )
+                    )
             print(json.dumps(output, indent=2))
         return 0
     report = check_alpaca_inventory(
