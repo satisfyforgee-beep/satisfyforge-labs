@@ -202,7 +202,7 @@ class TradierSandbox:
         readonly = path in ("/user/profile", "/markets/quotes",
                             "/markets/clock")
         readonly = readonly or bool(re.fullmatch(
-            r"/accounts/VA[A-Z0-9]{5,18}/(?:balances|positions|orders(?:/[0-9]{1,18})?)", path
+            r"/accounts/VA[A-Z0-9]{5,18}/(?:balances|positions|history|orders(?:/[0-9]{1,18})?)", path
         ))
         order_path = bool(re.fullmatch(r"/accounts/VA[A-Z0-9]{5,18}/orders", path))
         if method == "GET":

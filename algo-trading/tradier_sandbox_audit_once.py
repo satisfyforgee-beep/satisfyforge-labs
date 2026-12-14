@@ -85,6 +85,34 @@ def _positive_price(value):
     return None
 
 
+def _history_trade_view(event):
+    """Return non-identifying trade evidence from one history event."""
+    if not isinstance(event, dict):
+        return {"shape": "invalid"}
+    trade = event.get("trade")
+    if not isinstance(trade, dict):
+        trade = event
+    raw_quantity = trade.get("quantity")
+    try:
+        quantity = Decimal(str(raw_quantity))
+        direction = ("buy" if quantity > 0 else
+                     "sell" if quantity < 0 else "zero")
+    except (InvalidOperation, TypeError, ValueError):
+        direction = "unknown"
+    date = event.get("date")
+    return {
+        "sofi": trade.get("symbol") == "SOFI",
+        "event_type": event.get("type") if event.get("type") == "trade" else "unknown",
+        "trade_type": trade.get("trade_type") if trade.get("trade_type") in (
+            "Equity", "Stock") else "unknown",
+        "direction": direction,
+        "quantity": _quantity(abs(quantity)) if direction not in (
+            "unknown", "zero") else direction,
+        "price": _positive_price(trade.get("price")),
+        "target_date": isinstance(date, str) and date.startswith("2026-10-21"),
+    }
+
+
 def _view_leg(leg):
     if not isinstance(leg, dict):
         return {"shape": "invalid"}
@@ -238,6 +266,40 @@ def examine(client):
     except Exception as error:
         report["position_failure"] = _safe_failure("sandbox_positions", error)
     try:
+        history_raw = client._request(
+            "GET", base + "/history",
+            query={
+                "page": 1, "limit": 1000, "type": "trade",
+                "start": "2026-10-21", "end": "2026-10-21",
+                "symbol": "SOFI", "exact_match": "true",
+            })
+        events, shape = _listify_envelope(history_raw, "history", "event")
+        views = [_history_trade_view(item) for item in events[:100]]
+        matching = [
+            item for item in views
+            if item.get("sofi") and item.get("event_type") == "trade"
+            and item.get("target_date")
+        ]
+        report["historical_trade_audit"] = {
+            "state": "HISTORY_READABLE",
+            "shape": shape,
+            "event_count": min(len(events), 1001),
+            "matching_sofi_trade_events": len(matching),
+            "buy_events": sum(x.get("direction") == "buy" for x in matching),
+            "sell_events": sum(x.get("direction") == "sell" for x in matching),
+            "order_identifiers_reported": False,
+            "protective_exit_linkage_verified": False,
+            "actions_sent": 0,
+        }
+    except Exception as error:
+        report["historical_trade_audit"] = {
+            "state": "HISTORY_UNAVAILABLE",
+            "failure": _safe_failure("sandbox_trade_history", error)["failure"],
+            "order_identifiers_reported": False,
+            "protective_exit_linkage_verified": False,
+            "actions_sent": 0,
+        }
+    try:
         orders_raw = client._request(
             "GET", base + "/orders",
             query={"limit": 1000, "includeTags": "true"})
@@ -334,6 +396,12 @@ def _paper_entry_preflight(report):
     blocked = {"orders_allowed": False, "state": "HALT_BROKER_STATE_UNVERIFIED"}
     if any(k in report for k in ("failure", "balance_failure", "position_failure", "order_failure")):
         return blocked
+    history = report.get("historical_trade_audit")
+    if isinstance(history, dict) and history.get("state") != "HISTORY_READABLE":
+        return {
+            "orders_allowed": False,
+            "state": "HALT_HISTORICAL_ACTIVITY_UNAVAILABLE",
+        }
     if (report.get("positions_shape") not in ("empty_positions", "list", "single_dict")
             or report.get("orders_shape") not in ("empty_orders", "list", "single_dict")
             or report.get("pending_orders_count_class") == "unknown"
