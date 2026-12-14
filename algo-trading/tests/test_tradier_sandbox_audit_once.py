@@ -3,14 +3,18 @@ import json
 import unittest
 
 from zerocost_bot.tradier_paper import TradierSandbox
-from tradier_sandbox_audit_once import examine, _view_order, _listify_envelope, _group_view, _paper_entry_preflight
+from tradier_sandbox_audit_once import (
+    examine, _view_order, _listify_envelope, _group_view,
+    _history_trade_view, _paper_entry_preflight,
+)
 
 
 class FakeTransport:
-    def __init__(self, *, positions=None, orders=None):
+    def __init__(self, *, positions=None, orders=None, history=None):
         self.calls = []
         self.positions = positions or []
         self.orders = orders or []
+        self.history = history or []
 
     def __call__(self, method, path, query, form):
         self.calls.append((method, path, query, form))
@@ -23,6 +27,9 @@ class FakeTransport:
         if path.endswith("/positions"):
             return {"positions": {"position": self.positions}} if self.positions else {
                 "positions": "null"}
+        if path.endswith("/history"):
+            return {"history": {"event": self.history}} if self.history else {
+                "history": "null"}
         if path.endswith("/orders"):
             return {"orders": {"order": self.orders}} if self.orders else {
                 "orders": "null"}
@@ -156,6 +163,49 @@ class SandboxAuditTests(unittest.TestCase):
         self.assertEqual(report["native_reconciler"]["actions_sent"], 0)
         self.assertTrue(all(x[0] == "GET" for x in tr.calls))
         self.assertNotIn("191100", json.dumps(report))
+
+    def test_historical_trade_probe_is_sanitized_and_read_only(self):
+        history = [{
+            "date": "2026-10-21T14:58:00.000Z", "type": "trade",
+            "amount": -14.84,
+            "trade": {
+                "symbol": "SOFI", "quantity": 1, "price": 14.84,
+                "trade_type": "Equity",
+                "description": "PRIVATE BROKER NARRATIVE 123456789",
+            },
+        }]
+        view = _history_trade_view(history[0])
+        self.assertEqual(view["direction"], "buy")
+        self.assertEqual(view["quantity"], "one")
+        self.assertTrue(view["target_date"])
+        self.assertNotIn("PRIVATE", json.dumps(view))
+        tr = FakeTransport(history=history)
+        report = examine(TradierSandbox(token="FAKE_SECRET", transport=tr))
+        evidence = report["historical_trade_audit"]
+        self.assertEqual(evidence["state"], "HISTORY_READABLE")
+        self.assertEqual(evidence["matching_sofi_trade_events"], 1)
+        self.assertEqual(evidence["buy_events"], 1)
+        self.assertEqual(evidence["sell_events"], 0)
+        self.assertFalse(evidence["protective_exit_linkage_verified"])
+        self.assertTrue(all(call[0] == "GET" for call in tr.calls))
+        exposed = json.dumps(report)
+        self.assertNotIn("PRIVATE", exposed)
+        self.assertNotIn("123456789", exposed)
+
+    def test_unavailable_history_fails_closed_without_raw_error(self):
+        class NoHistory(FakeTransport):
+            def __call__(self, method, path, query, form):
+                if path.endswith("/history"):
+                    raise OSError("PRIVATE_ACCOUNT_AND_TOKEN")
+                return super().__call__(method, path, query, form)
+        report = examine(TradierSandbox(token="FAKE", transport=NoHistory()))
+        self.assertEqual(
+            report["historical_trade_audit"]["state"],
+            "HISTORY_UNAVAILABLE")
+        self.assertEqual(
+            report["paper_entry_preflight"]["state"],
+            "HALT_HISTORICAL_ACTIVITY_UNAVAILABLE")
+        self.assertNotIn("PRIVATE_ACCOUNT", json.dumps(report))
 
     def test_broker_error_remains_sanitized(self):
         class Broken(FakeTransport):

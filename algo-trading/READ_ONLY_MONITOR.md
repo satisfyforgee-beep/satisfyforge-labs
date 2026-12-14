@@ -51,12 +51,27 @@ protection or guaranteed stop-price execution.** Additional session,
 partial-fill, expiration, restart, and live-data tests remain required.
 Evidence: https://github.com/satisfyforgee-beep/satisfyforge-labs/actions/runs/39621609697 .
 
+## Historical activity audit
+
+The one-shot audit also requests the official SANDBOX account-history endpoint
+for SOFI trade activity on October 21, 2026. This is a GET-only query with a
+fixed date, symbol and trade-type filter. Output is limited to counts and
+non-identifying trade direction/shape; descriptions, account numbers, order
+IDs, tokens and raw responses are never emitted.
+
+Account history is transaction evidence, not order-lifecycle evidence. Even a
+readable buy or sell event cannot prove that a native OTOCO target and stop
+remained linked or protected the position. Missing, rejected, malformed or
+unavailable history therefore fails closed and cannot authorize a new paper
+entry. Exact protective-exit reconciliation still requires broker-readable
+order details or an independently preserved private order ID.
+
 ## Run offline tests ($0, no broker secrets)
 
 ```bash
 cd algo-trading
 python3 -m unittest discover -s tests -q
-python3 -m compileall -q zerocost_bot/tradier_reconciliation.py zerocost_bot/paper_supervisor.py tradier_watch.py
+python3 -m compileall -q zerocost_bot/tradier_reconciliation.py zerocost_bot/paper_supervisor.py tradier_watch.py tradier_sandbox_audit_once.py
 ```
 
 The monitor has no test-fixture order IDs embedded, no trading endpoint,

@@ -63,6 +63,8 @@ class SimulatedBroker:
         if method == "GET" and path.endswith("/positions"):
             return {"positions": {"position": self.positions}} if self.positions else {
                 "positions": None}
+        if method == "GET" and path.endswith("/history"):
+            return {"history": None}
         if method == "GET" and path.endswith("/orders"):
             return {"orders": {"order": self.orders}} if self.orders else {
                 "orders": None}
@@ -138,11 +140,13 @@ class RequestTests(unittest.TestCase):
             sb._request("POST", "/user/profile", form={})
         with self.assertRaises(PaperBlocked):
             sb._request("GET", "https://api.tradier.com/v1/user/profile")
-        with self.assertRaises(PaperBlocked):
-            sb._request("GET", "/accounts/" + ACCOUNT + "/history")
+        self.assertEqual(
+            sb._request("GET", "/accounts/" + ACCOUNT + "/history"),
+            {"history": None})
         with self.assertRaises(PaperBlocked):
             sb._request("DELETE", "/accounts/" + ACCOUNT + "/orders/1")
-        self.assertEqual(records.calls, [])
+        self.assertEqual(len(records.calls), 1)
+        self.assertEqual(records.calls[0][0], "GET")
 
     def test_direct_order_request_never_bypasses_bracket_constraints(self):
         sb, tr = broker()
