@@ -727,6 +727,180 @@ def stress_execution_costs(round_trips, scenarios, *, initial_cash):
     }
 
 
+def audit_legacy_forward_qa(document):
+    """Verify the existing delayed-quote virtual ledger without inventing alpha.
+
+    This adapter is deliberately narrow: it recognizes the version-1 private
+    forward-QA document, recomputes every debit, credit, fee and realized P&L,
+    and proves that the reported cash is arithmetically consistent. The legacy
+    document has quote timestamps but no provider name or aligned benchmark
+    marks, so those gaps remain explicit and prohibit any alpha claim.
+    """
+    blocked = {
+        "paper_only": True,
+        "broker_submit_allowed": False,
+        "broker_paper_fill_count": 0,
+        "status": "BLOCKED_UNSAFE_LEGACY_LEDGER",
+    }
+
+    def fail(reason):
+        return dict(blocked, blocker=reason)
+
+    if not isinstance(document, dict) or set(document) != {
+            "version", "initial_cash", "cash", "entries", "positions", "events"}:
+        return fail("INVALID_DOCUMENT_SCHEMA")
+    if document.get("version") != 1 or type(document.get("entries")) is not int \
+            or document["entries"] < 0 or not isinstance(document.get("positions"), dict) \
+            or not isinstance(document.get("events"), list):
+        return fail("INVALID_DOCUMENT_HEADER")
+    try:
+        initial_cash = dec(document["initial_cash"])
+        reported_cash = dec(document["cash"])
+    except (ArithmeticError, TypeError, ValueError):
+        return fail("INVALID_CASH")
+    if initial_cash <= 0 or reported_cash < 0 or not document["events"]:
+        return fail("INVALID_CASH_OR_EMPTY_EVENTS")
+
+    common = {
+        "action", "symbol", "quantity", "virtual_price", "fee",
+        "checked_at", "quote_at", "simulated_not_broker_fill",
+    }
+    buy_fields = common | {"virtual_debit", "policy"}
+    sell_fields = common | {"realized_pnl", "reason"}
+    cash = initial_cash
+    inventory = {}
+    buy_count = 0
+    sell_count = 0
+    total_fees = Decimal(0)
+    realized_total = Decimal(0)
+    previous_checked = None
+    lags = []
+
+    for event in document["events"]:
+        if not isinstance(event, dict):
+            return fail("NON_MAPPING_EVENT")
+        action = event.get("action")
+        expected = buy_fields if action == "BUY" else sell_fields if action == "SELL" else None
+        if expected is None or set(event) != expected:
+            return fail("INVALID_EVENT_SCHEMA")
+        symbol = event.get("symbol")
+        if not isinstance(symbol, str) or not symbol or any(
+                char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"
+                for char in symbol):
+            return fail("INVALID_SYMBOL")
+        try:
+            quantity = dec(event["quantity"])
+            price = dec(event["virtual_price"])
+            fee = dec(event["fee"])
+            checked = utc(event["checked_at"])
+            quoted = utc(event["quote_at"])
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            return fail("INVALID_EVENT_VALUES")
+        if quantity <= 0 or price <= 0 or fee < 0 \
+                or event.get("simulated_not_broker_fill") is not True \
+                or quoted > checked \
+                or (previous_checked is not None and checked < previous_checked):
+            return fail("INVALID_EVENT_ORDER_OR_PROVENANCE")
+        previous_checked = checked
+        lags.append(Decimal(str((checked - quoted).total_seconds())))
+        held, basis = inventory.get(symbol, (Decimal(0), Decimal(0)))
+        total_fees += fee
+
+        if action == "BUY":
+            try:
+                debit = dec(event["virtual_debit"])
+            except (ArithmeticError, TypeError, ValueError):
+                return fail("INVALID_BUY_DEBIT")
+            if debit != price * quantity + fee or debit > cash:
+                return fail("BUY_CASH_MISMATCH")
+            cash -= debit
+            inventory[symbol] = (held + quantity, basis + debit)
+            buy_count += 1
+        else:
+            if quantity > held:
+                return fail("SELL_EXCEEDS_INVENTORY")
+            try:
+                reported_pnl = dec(event["realized_pnl"])
+            except (ArithmeticError, TypeError, ValueError):
+                return fail("INVALID_REALIZED_PNL")
+            proceeds = price * quantity - fee
+            released_basis = basis * quantity / held
+            calculated_pnl = proceeds - released_basis
+            if reported_pnl != calculated_pnl:
+                return fail("REALIZED_PNL_MISMATCH")
+            cash += proceeds
+            realized_total += reported_pnl
+            remaining = held - quantity
+            if remaining:
+                inventory[symbol] = (
+                    remaining, basis - released_basis,
+                )
+            else:
+                inventory.pop(symbol, None)
+            sell_count += 1
+
+    if buy_count != document["entries"]:
+        return fail("ENTRY_COUNT_MISMATCH")
+    if bool(inventory) != bool(document["positions"]):
+        return fail("POSITION_STATE_MISMATCH")
+    if cash != reported_cash:
+        return fail("FINAL_CASH_MISMATCH")
+    if inventory:
+        return {
+            "paper_only": True,
+            "broker_submit_allowed": False,
+            "broker_paper_fill_count": 0,
+            "status": "OPEN_POSITIONS_UNMARKED",
+            "simulated_fill_count": len(document["events"]),
+            "open_position_count": len(inventory),
+            "remaining_cash": str(cash),
+            "total_captured_fees": str(total_fees),
+            "alpha_claim_allowed": False,
+            "warning": (
+                "Legacy delayed-quote simulation remains open. No mark, P&L, "
+                "return, drawdown or benchmark result is reported."
+            ),
+        }
+    if realized_total != cash - initial_cash or buy_count != sell_count:
+        return fail("CLOSED_BOOK_ACCOUNTING_MISMATCH")
+
+    return {
+        "paper_only": True,
+        "broker_submit_allowed": False,
+        "broker_paper_fill_count": 0,
+        "status": "ACCOUNTING_VERIFIED_BENCHMARKS_MISSING",
+        "simulated_fill_count": len(document["events"]),
+        "closed_round_trip_count": sell_count,
+        "initial_cash": str(initial_cash),
+        "final_cash": str(cash),
+        "net_simulated_pnl": str(realized_total),
+        "net_simulated_return": str(realized_total / initial_cash),
+        "total_captured_fees": str(total_fees),
+        "quote_lag_seconds": {
+            "minimum": str(min(lags)),
+            "maximum": str(max(lags)),
+        },
+        "source_provenance": "PROVIDER_NAME_NOT_RECORDED_IN_LEGACY_LEDGER",
+        "benchmarks": {
+            "cash": {
+                "status": "AVAILABLE",
+                "final": str(initial_cash),
+                "return": "0",
+            },
+            "buy_hold": {"status": "MISSING_INDEPENDENT_ALIGNED_MARKS"},
+            "risk_matched_hold": {
+                "status": "MISSING_INDEPENDENT_ALIGNED_MARKS",
+            },
+        },
+        "alpha_claim_allowed": False,
+        "warning": (
+            "Arithmetic verification of delayed-quote virtual fills only. "
+            "These are not broker-paper fills. Missing provider provenance and "
+            "aligned benchmark marks prohibit any alpha or profit claim."
+        ),
+    }
+
+
 def journal_report(engine, observations):
     """Read existing SQLite paper journal; no separate fill ledger.
     Valuations must be independently supplied; never invent marks or drawdown.

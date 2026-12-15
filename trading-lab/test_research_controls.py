@@ -2,9 +2,10 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from research_controls import (
-    compare_equity, journal_report, journal_sourced_execution_events,
-    journal_sourced_round_trips, rank_markets, risk_matched_hold, size_long,
-    stress_execution_costs, stress_execution_event_costs,
+    audit_legacy_forward_qa, compare_equity, journal_report,
+    journal_sourced_execution_events, journal_sourced_round_trips,
+    rank_markets, risk_matched_hold, size_long, stress_execution_costs,
+    stress_execution_event_costs,
 )
 
 class ResearchControlsTests(unittest.TestCase):
@@ -252,6 +253,99 @@ class ResearchControlsTests(unittest.TestCase):
                 [dict(name="base", fee_bps=0, slippage_bps=0)],
                 initial_cash=500,
             )
+
+    def legacy_forward_document(self):
+        return {
+            "version": 1,
+            "initial_cash": "150.00",
+            "cash": "150.36",
+            "entries": 2,
+            "positions": {},
+            "events": [
+                {
+                    "action": "BUY", "symbol": "AAA", "quantity": 1,
+                    "virtual_price": "10.00", "fee": "0.01",
+                    "virtual_debit": "10.01", "policy": {"test": True},
+                    "checked_at": "2026-10-27T14:00:00Z",
+                    "quote_at": "2026-10-27T13:45:00Z",
+                    "simulated_not_broker_fill": True,
+                },
+                {
+                    "action": "BUY", "symbol": "BBB", "quantity": 1,
+                    "virtual_price": "20.00", "fee": "0.01",
+                    "virtual_debit": "20.01", "policy": {"test": True},
+                    "checked_at": "2026-10-27T14:00:00Z",
+                    "quote_at": "2026-10-27T13:45:00Z",
+                    "simulated_not_broker_fill": True,
+                },
+                {
+                    "action": "SELL", "symbol": "AAA", "quantity": 1,
+                    "virtual_price": "10.50", "fee": "0.01",
+                    "realized_pnl": "0.48", "reason": "TARGET",
+                    "checked_at": "2026-10-27T16:00:00Z",
+                    "quote_at": "2026-10-27T15:45:00Z",
+                    "simulated_not_broker_fill": True,
+                },
+                {
+                    "action": "SELL", "symbol": "BBB", "quantity": 1,
+                    "virtual_price": "19.90", "fee": "0.01",
+                    "realized_pnl": "-0.12", "reason": "SESSION_END",
+                    "checked_at": "2026-10-27T19:50:00Z",
+                    "quote_at": "2026-10-27T19:35:00Z",
+                    "simulated_not_broker_fill": True,
+                },
+            ],
+        }
+
+    def test_legacy_forward_audit_reconciles_cash_fees_and_fills(self):
+        report = audit_legacy_forward_qa(self.legacy_forward_document())
+        self.assertEqual(
+            report["status"], "ACCOUNTING_VERIFIED_BENCHMARKS_MISSING")
+        self.assertEqual(report["simulated_fill_count"], 4)
+        self.assertEqual(report["closed_round_trip_count"], 2)
+        self.assertEqual(Decimal(report["final_cash"]), Decimal("150.36"))
+        self.assertEqual(Decimal(report["net_simulated_pnl"]), Decimal(".36"))
+        self.assertEqual(
+            Decimal(report["net_simulated_return"]), Decimal(".0024"))
+        self.assertEqual(Decimal(report["total_captured_fees"]), Decimal(".04"))
+        self.assertEqual(report["broker_paper_fill_count"], 0)
+        self.assertEqual(
+            report["benchmarks"]["buy_hold"]["status"],
+            "MISSING_INDEPENDENT_ALIGNED_MARKS")
+        self.assertFalse(report["alpha_claim_allowed"])
+
+    def test_legacy_forward_audit_fails_closed_on_tampering(self):
+        cases = []
+        wrong_cash = self.legacy_forward_document()
+        wrong_cash["cash"] = "151"
+        cases.append(("FINAL_CASH_MISMATCH", wrong_cash))
+        future_quote = self.legacy_forward_document()
+        future_quote["events"][0]["quote_at"] = "2026-10-27T14:00:01Z"
+        cases.append(("INVALID_EVENT_ORDER_OR_PROVENANCE", future_quote))
+        fake_broker_fill = self.legacy_forward_document()
+        fake_broker_fill["events"][0]["simulated_not_broker_fill"] = False
+        cases.append(("INVALID_EVENT_ORDER_OR_PROVENANCE", fake_broker_fill))
+        wrong_pnl = self.legacy_forward_document()
+        wrong_pnl["events"][-1]["realized_pnl"] = "9"
+        cases.append(("REALIZED_PNL_MISMATCH", wrong_pnl))
+        for reason, document in cases:
+            with self.subTest(reason=reason):
+                report = audit_legacy_forward_qa(document)
+                self.assertEqual(report["status"], "BLOCKED_UNSAFE_LEGACY_LEDGER")
+                self.assertEqual(report["blocker"], reason)
+                self.assertNotIn("net_simulated_pnl", report)
+
+    def test_legacy_forward_audit_withholds_open_inventory_results(self):
+        document = self.legacy_forward_document()
+        document["events"] = document["events"][:-1]
+        document["cash"] = "130.47"
+        document["positions"] = {"BBB": {"quantity": 1}}
+        report = audit_legacy_forward_qa(document)
+        self.assertEqual(report["status"], "OPEN_POSITIONS_UNMARKED")
+        self.assertEqual(report["simulated_fill_count"], 3)
+        self.assertNotIn("net_simulated_pnl", report)
+        self.assertNotIn("net_simulated_return", report)
+        self.assertFalse(report["alpha_claim_allowed"])
 
     def cost_trades(self):
         return [
