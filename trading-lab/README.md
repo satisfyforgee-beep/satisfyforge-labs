@@ -157,6 +157,15 @@ returns `OPEN_POSITIONS_UNMARKED` and withholds P&L, return and drawdown rather
 than inventing a mark. Closed-book drawdown is computed only at verified flat
 inventory checkpoints.
 
+`audit_legacy_forward_qa` verifies the existing version-1 private forward-QA
+document without importing it into a new fill ledger. It recomputes every
+virtual debit, credit, captured fee, realized result and final cash balance,
+requires every event to remain explicitly simulated, and rejects future quote
+timestamps, oversells, mismatched positions or altered totals. A closed ledger
+can report verified arithmetic, but its missing provider name and independent
+aligned buy-and-hold/risk-matched marks remain blockers; the audit therefore
+sets `alpha_claim_allowed=false` and never labels those events broker fills.
+
 ## Important boundaries and roadmap
 
 1. No broker API keys in this public GitHub repository or test logs. Future
