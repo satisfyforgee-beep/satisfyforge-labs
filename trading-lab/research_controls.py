@@ -901,6 +901,241 @@ def audit_legacy_forward_qa(document):
     }
 
 
+
+def benchmark_coverage_report(executions, benchmark_marks, *,
+                              max_quote_lag_seconds=60):
+    """Audit whether fixed executions have independently aligned benchmarks.
+
+    This is a coverage gate, not a strategy evaluator.  It accepts only closed,
+    pre-existing paper execution periods and independent executable-side marks
+    that were available by the same period boundaries.  Costs and exposure must
+    match exactly.  Any gap blocks comparison and withholds returns rather than
+    filling or backfilling evidence.
+    """
+    report = {
+        "paper_only": True,
+        "broker_submit_allowed": False,
+        "benchmark_comparison_allowed": False,
+        "alpha_claim_allowed": False,
+        "status": "BLOCKED_BENCHMARK_COVERAGE",
+        "execution_count": 0,
+        "covered_period_count": 0,
+        "blockers": [],
+    }
+
+    def block(reason, trade_id=None):
+        item = {"reason": reason}
+        if trade_id is not None:
+            item["trade_id"] = trade_id
+        if item not in report["blockers"]:
+            report["blockers"].append(item)
+
+    if isinstance(max_quote_lag_seconds, bool) or not isfinite(
+            max_quote_lag_seconds) or max_quote_lag_seconds <= 0:
+        block("INVALID_FRESHNESS_LIMIT")
+        return report
+    if not isinstance(executions, (list, tuple)) or not executions:
+        block("NO_FIXED_EXECUTIONS")
+        return report
+    if not isinstance(benchmark_marks, (list, tuple)):
+        block("INVALID_BENCHMARK_COLLECTION")
+        return report
+
+    execution_fields = {
+        "trade_id", "symbol", "opened_at", "closed_at", "entry_quote_at",
+        "exit_quote_at", "entry_provider", "exit_provider", "quantity",
+        "entry_price", "exit_price", "fee_bps", "slippage_bps",
+        "exposure_fraction", "cost_model_verified", "quote_delayed",
+    }
+    mark_fields = {
+        "trade_id", "symbol", "opened_at", "closed_at", "start_mark_at",
+        "end_mark_at", "start_available_at", "end_available_at", "start_ask",
+        "end_bid", "fee_bps", "slippage_bps", "exposure_fraction",
+        "provider", "source", "independently_verified", "quote_delayed",
+        "cost_model_verified",
+    }
+
+    parsed = {}
+    for row in executions:
+        trade_id = row.get("trade_id") if isinstance(row, dict) else None
+        if not isinstance(row, dict) or set(row) != execution_fields:
+            block("INVALID_EXECUTION_SCHEMA", trade_id)
+            continue
+        if not isinstance(trade_id, str) or not trade_id:
+            block("MISSING_EXECUTION_ID")
+            continue
+        if trade_id in parsed:
+            block("DUPLICATE_EXECUTION_ID", trade_id)
+            continue
+        symbol = row["symbol"]
+        providers = (row["entry_provider"], row["exit_provider"])
+        if not isinstance(symbol, str) or not symbol:
+            block("MISSING_EXECUTION_SYMBOL", trade_id)
+            continue
+        if not all(isinstance(value, str) and value for value in providers):
+            block("MISSING_EXECUTION_PROVIDER_IDENTITY", trade_id)
+        if row["quote_delayed"] not in (False, 0):
+            block("DELAYED_EXECUTION_QUOTE", trade_id)
+        if row["cost_model_verified"] is not True:
+            block("UNVERIFIED_EXECUTION_COST_MODEL", trade_id)
+        try:
+            opened = utc(row["opened_at"])
+            closed = utc(row["closed_at"])
+            entry_quote = utc(row["entry_quote_at"])
+            exit_quote = utc(row["exit_quote_at"])
+            quantity, entry_price, exit_price, fee_bps, slippage_bps, exposure = map(
+                dec, (
+                    row["quantity"], row["entry_price"], row["exit_price"],
+                    row["fee_bps"], row["slippage_bps"],
+                    row["exposure_fraction"],
+                ),
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            block("INVALID_EXECUTION_VALUES", trade_id)
+            continue
+        if opened >= closed:
+            block("INVALID_EXECUTION_PERIOD", trade_id)
+        if entry_quote > opened or exit_quote > closed:
+            block("FUTURE_EXECUTION_QUOTE", trade_id)
+        elif max(
+                (opened - entry_quote).total_seconds(),
+                (closed - exit_quote).total_seconds(),
+        ) > max_quote_lag_seconds:
+            block("STALE_OR_DELAYED_EXECUTION_QUOTE", trade_id)
+        if quantity <= 0 or min(entry_price, exit_price) <= 0 \
+                or min(fee_bps, slippage_bps) < 0 \
+                or max(fee_bps, slippage_bps) > 1000 \
+                or not Decimal(0) < exposure <= Decimal(1):
+            block("INVALID_EXECUTION_ECONOMICS", trade_id)
+        parsed[trade_id] = {
+            "symbol": symbol,
+            "opened": opened,
+            "closed": closed,
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+            "fee_bps": fee_bps,
+            "slippage_bps": slippage_bps,
+            "exposure": exposure,
+        }
+
+    report["execution_count"] = len(parsed)
+    marks = {}
+    for row in benchmark_marks:
+        trade_id = row.get("trade_id") if isinstance(row, dict) else None
+        if not isinstance(row, dict) or set(row) != mark_fields:
+            block("INVALID_BENCHMARK_SCHEMA", trade_id)
+            continue
+        if not isinstance(trade_id, str) or not trade_id:
+            block("MISSING_BENCHMARK_ID")
+            continue
+        if trade_id in marks:
+            block("DUPLICATE_BENCHMARK_ID", trade_id)
+            continue
+        marks[trade_id] = row
+
+    for extra_id in sorted(set(marks) - set(parsed)):
+        block("BENCHMARK_WITHOUT_EXECUTION", extra_id)
+
+    comparisons = []
+    for trade_id, execution in parsed.items():
+        row = marks.get(trade_id)
+        if row is None:
+            block("MISSING_ALIGNED_BENCHMARK", trade_id)
+            continue
+        if row["symbol"] != execution["symbol"]:
+            block("BENCHMARK_SYMBOL_MISMATCH", trade_id)
+            continue
+        try:
+            opened = utc(row["opened_at"])
+            closed = utc(row["closed_at"])
+            start_mark_at = utc(row["start_mark_at"])
+            end_mark_at = utc(row["end_mark_at"])
+            start_available = utc(row["start_available_at"])
+            end_available = utc(row["end_available_at"])
+            start_ask, end_bid, fee_bps, slippage_bps, exposure = map(
+                dec, (
+                    row["start_ask"], row["end_bid"], row["fee_bps"],
+                    row["slippage_bps"], row["exposure_fraction"],
+                ),
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            block("INVALID_BENCHMARK_VALUES", trade_id)
+            continue
+        if opened != execution["opened"] or closed != execution["closed"]:
+            block("UNMATCHED_BENCHMARK_PERIOD", trade_id)
+            continue
+        if not isinstance(row["provider"], str) or not row["provider"] \
+                or not isinstance(row["source"], str) or not row["source"]:
+            block("MISSING_BENCHMARK_PROVENANCE", trade_id)
+        if row["independently_verified"] is not True:
+            block("UNVERIFIED_OR_FABRICATED_BENCHMARK", trade_id)
+        if row["quote_delayed"] not in (False, 0):
+            block("DELAYED_BENCHMARK_MARK", trade_id)
+        if row["cost_model_verified"] is not True:
+            block("UNVERIFIED_BENCHMARK_COST_MODEL", trade_id)
+        if start_mark_at > opened or end_mark_at > closed:
+            block("FUTURE_BENCHMARK_MARK", trade_id)
+        if start_available < start_mark_at \
+                or end_available < end_mark_at \
+                or start_available > opened or end_available > closed:
+            block("LOOKAHEAD_BENCHMARK_AVAILABILITY", trade_id)
+        if max(
+                (opened - start_mark_at).total_seconds(),
+                (closed - end_mark_at).total_seconds(),
+        ) > max_quote_lag_seconds:
+            block("STALE_BENCHMARK_MARK", trade_id)
+        if min(start_ask, end_bid) <= 0 \
+                or min(fee_bps, slippage_bps) < 0 \
+                or max(fee_bps, slippage_bps) > 1000 \
+                or not Decimal(0) < exposure <= Decimal(1):
+            block("INVALID_BENCHMARK_ECONOMICS", trade_id)
+        if fee_bps != execution["fee_bps"] \
+                or slippage_bps != execution["slippage_bps"]:
+            block("UNMATCHED_COST_ASSUMPTIONS", trade_id)
+        if exposure != execution["exposure"]:
+            block("UNMATCHED_EXPOSURE", trade_id)
+        if any(item.get("trade_id") == trade_id for item in report["blockers"]):
+            continue
+
+        fee = fee_bps / Decimal(10000)
+        slip = slippage_bps / Decimal(10000)
+        strategy_buy = execution["entry_price"] * (1 + slip) * (1 + fee)
+        strategy_sell = execution["exit_price"] * (1 - slip) * (1 - fee)
+        benchmark_buy = start_ask * (1 + slip) * (1 + fee)
+        benchmark_sell = end_bid * (1 - slip) * (1 - fee)
+        strategy_return = (strategy_sell / strategy_buy - 1) * exposure
+        benchmark_return = (benchmark_sell / benchmark_buy - 1) * exposure
+        comparisons.append({
+            "trade_id": trade_id,
+            "symbol": execution["symbol"],
+            "opened_at": opened.isoformat(),
+            "closed_at": closed.isoformat(),
+            "strategy_net_return_at_matched_exposure": str(strategy_return),
+            "benchmark_net_return_at_matched_exposure": str(benchmark_return),
+            "difference": str(strategy_return - benchmark_return),
+            "provider": row["provider"],
+            "source": row["source"],
+        })
+
+    report["covered_period_count"] = len(comparisons)
+    if report["blockers"]:
+        report["warning"] = (
+            "Coverage gaps block benchmark comparison. No missing mark is "
+            "backfilled and no strategy advantage or alpha may be reported."
+        )
+        return report
+    report.update({
+        "status": "BENCHMARK_COVERAGE_VERIFIED",
+        "benchmark_comparison_allowed": True,
+        "comparisons": comparisons,
+        "warning": (
+            "Matched-period arithmetic only. Statistical alpha, deployability "
+            "and future profit remain unproven; alpha_claim_allowed stays false."
+        ),
+    })
+    return report
+
+
 def journal_report(engine, observations):
     """Read existing SQLite paper journal; no separate fill ledger.
     Valuations must be independently supplied; never invent marks or drawdown.

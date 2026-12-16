@@ -2,7 +2,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from research_controls import (
-    audit_legacy_forward_qa, compare_equity, journal_report,
+    audit_legacy_forward_qa, benchmark_coverage_report, compare_equity,
+    journal_report,
     journal_sourced_execution_events, journal_sourced_round_trips,
     rank_markets, risk_matched_hold, size_long, stress_execution_costs,
     stress_execution_event_costs,
@@ -346,6 +347,154 @@ class ResearchControlsTests(unittest.TestCase):
         self.assertNotIn("net_simulated_pnl", report)
         self.assertNotIn("net_simulated_return", report)
         self.assertFalse(report["alpha_claim_allowed"])
+
+    def benchmark_execution(self):
+        return {
+            "trade_id": "AAA-1",
+            "symbol": "AAA",
+            "opened_at": "2026-01-01T14:30:10Z",
+            "closed_at": "2026-01-01T15:30:10Z",
+            "entry_quote_at": "2026-01-01T14:30:05Z",
+            "exit_quote_at": "2026-01-01T15:30:05Z",
+            "entry_provider": "paper-feed",
+            "exit_provider": "paper-feed",
+            "quantity": "1",
+            "entry_price": "100",
+            "exit_price": "105",
+            "fee_bps": "10",
+            "slippage_bps": "5",
+            "exposure_fraction": ".5",
+            "cost_model_verified": True,
+            "quote_delayed": False,
+        }
+
+    def benchmark_mark(self):
+        return {
+            "trade_id": "AAA-1",
+            "symbol": "AAA",
+            "opened_at": "2026-01-01T14:30:10Z",
+            "closed_at": "2026-01-01T15:30:10Z",
+            "start_mark_at": "2026-01-01T14:30:05Z",
+            "end_mark_at": "2026-01-01T15:30:05Z",
+            "start_available_at": "2026-01-01T14:30:07Z",
+            "end_available_at": "2026-01-01T15:30:07Z",
+            "start_ask": "100",
+            "end_bid": "103",
+            "fee_bps": "10",
+            "slippage_bps": "5",
+            "exposure_fraction": ".5",
+            "provider": "independent-feed",
+            "source": "fixture://independent-feed/AAA",
+            "independently_verified": True,
+            "quote_delayed": False,
+            "cost_model_verified": True,
+        }
+
+    def test_benchmark_coverage_allows_only_matched_independent_periods(self):
+        report = benchmark_coverage_report(
+            [self.benchmark_execution()], [self.benchmark_mark()])
+        self.assertEqual(report["status"], "BENCHMARK_COVERAGE_VERIFIED")
+        self.assertTrue(report["benchmark_comparison_allowed"])
+        self.assertEqual(report["covered_period_count"], 1)
+        self.assertFalse(report["alpha_claim_allowed"])
+        self.assertGreater(
+            Decimal(report["comparisons"][0]["difference"]), Decimal(0))
+
+    def test_benchmark_coverage_blocks_provenance_freshness_and_lookahead(self):
+        cases = []
+
+        missing_provider = self.benchmark_execution()
+        missing_provider["entry_provider"] = ""
+        cases.append((
+            missing_provider, self.benchmark_mark(),
+            "MISSING_EXECUTION_PROVIDER_IDENTITY",
+        ))
+
+        delayed_execution = self.benchmark_execution()
+        delayed_execution["quote_delayed"] = True
+        cases.append((
+            delayed_execution, self.benchmark_mark(),
+            "DELAYED_EXECUTION_QUOTE",
+        ))
+
+        stale_execution = self.benchmark_execution()
+        stale_execution["entry_quote_at"] = "2026-01-01T14:28:00Z"
+        cases.append((
+            stale_execution, self.benchmark_mark(),
+            "STALE_OR_DELAYED_EXECUTION_QUOTE",
+        ))
+
+        future_execution = self.benchmark_execution()
+        future_execution["exit_quote_at"] = "2026-01-01T15:30:11Z"
+        cases.append((
+            future_execution, self.benchmark_mark(),
+            "FUTURE_EXECUTION_QUOTE",
+        ))
+
+        delayed_mark = self.benchmark_mark()
+        delayed_mark["quote_delayed"] = True
+        cases.append((
+            self.benchmark_execution(), delayed_mark,
+            "DELAYED_BENCHMARK_MARK",
+        ))
+
+        fabricated_mark = self.benchmark_mark()
+        fabricated_mark["independently_verified"] = False
+        cases.append((
+            self.benchmark_execution(), fabricated_mark,
+            "UNVERIFIED_OR_FABRICATED_BENCHMARK",
+        ))
+
+        unmatched_period = self.benchmark_mark()
+        unmatched_period["closed_at"] = "2026-01-01T15:31:10Z"
+        cases.append((
+            self.benchmark_execution(), unmatched_period,
+            "UNMATCHED_BENCHMARK_PERIOD",
+        ))
+
+        lookahead = self.benchmark_mark()
+        lookahead["start_available_at"] = "2026-01-01T14:30:11Z"
+        cases.append((
+            self.benchmark_execution(), lookahead,
+            "LOOKAHEAD_BENCHMARK_AVAILABILITY",
+        ))
+
+        for execution, mark, reason in cases:
+            with self.subTest(reason=reason):
+                report = benchmark_coverage_report([execution], [mark])
+                self.assertEqual(
+                    report["status"], "BLOCKED_BENCHMARK_COVERAGE")
+                self.assertFalse(report["benchmark_comparison_allowed"])
+                self.assertFalse(report["alpha_claim_allowed"])
+                self.assertIn(
+                    reason, [item["reason"] for item in report["blockers"]])
+                self.assertNotIn("comparisons", report)
+
+    def test_benchmark_coverage_blocks_missing_marks_costs_and_exposure(self):
+        missing = benchmark_coverage_report(
+            [self.benchmark_execution()], [])
+        self.assertIn(
+            "MISSING_ALIGNED_BENCHMARK",
+            [item["reason"] for item in missing["blockers"]],
+        )
+
+        wrong_costs = self.benchmark_mark()
+        wrong_costs["fee_bps"] = "11"
+        costs = benchmark_coverage_report(
+            [self.benchmark_execution()], [wrong_costs])
+        self.assertIn(
+            "UNMATCHED_COST_ASSUMPTIONS",
+            [item["reason"] for item in costs["blockers"]],
+        )
+
+        wrong_exposure = self.benchmark_mark()
+        wrong_exposure["exposure_fraction"] = ".6"
+        exposure = benchmark_coverage_report(
+            [self.benchmark_execution()], [wrong_exposure])
+        self.assertIn(
+            "UNMATCHED_EXPOSURE",
+            [item["reason"] for item in exposure["blockers"]],
+        )
 
     def cost_trades(self):
         return [
