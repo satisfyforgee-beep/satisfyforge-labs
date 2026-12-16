@@ -166,6 +166,16 @@ can report verified arithmetic, but its missing provider name and independent
 aligned buy-and-hold/risk-matched marks remain blockers; the audit therefore
 sets `alpha_claim_allowed=false` and never labels those events broker fills.
 
+`benchmark_coverage_report` is the next review-only gate. It accepts a fixed
+closed execution list and independently sourced benchmark bid/ask marks only
+when provider identity, exact period boundaries, quote/availability timestamps,
+freshness, costs and exposure all match. Missing providers or marks, delayed or
+future quotes, lookahead availability, altered periods, fabricated verification,
+and unmatched costs/exposure block the entire comparison. A fully covered report
+may show matched-period arithmetic, but still keeps
+`alpha_claim_allowed=false`; it cannot establish statistical edge, deployment
+readiness or future profit.
+
 ## Important boundaries and roadmap
 
 1. No broker API keys in this public GitHub repository or test logs. Future
