@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "synthetic_fixture": true,
+  "warning": "Fictional integration fixture only. Not a market quote, fill, benchmark result, profit claim, or broker authorization.",
+  "executions": [
+    {
+      "trade_id": "SYNTHETIC-AAA-1",
+      "symbol": "AAA",
+      "opened_at": "2026-01-05T14:30:10Z",
+      "closed_at": "2026-01-05T15:30:10Z",
+      "entry_quote_at": "2026-01-05T14:30:05Z",
+      "exit_quote_at": "2026-01-05T15:30:05Z",
+      "entry_provider": "SYNTHETIC_FIXTURE_FEED",
+      "exit_provider": "SYNTHETIC_FIXTURE_FEED",
+      "quantity": "1",
+      "entry_price": "100",
+      "exit_price": "105",
+      "fee_bps": "10",
+      "slippage_bps": "5",
+      "exposure_fraction": "0.5",
+      "cost_model_verified": true,
+      "quote_delayed": false
+    }
+  ],
+  "benchmark_marks": [
+    {
+      "trade_id": "SYNTHETIC-AAA-1",
+      "symbol": "AAA",
+      "opened_at": "2026-01-05T14:30:10Z",
+      "closed_at": "2026-01-05T15:30:10Z",
+      "start_mark_at": "2026-01-05T14:30:05Z",
+      "end_mark_at": "2026-01-05T15:30:05Z",
+      "start_available_at": "2026-01-05T14:30:07Z",
+      "end_available_at": "2026-01-05T15:30:07Z",
+      "start_ask": "100",
+      "end_bid": "103",
+      "fee_bps": "10",
+      "slippage_bps": "5",
+      "exposure_fraction": "0.5",
+      "provider": "SYNTHETIC_INDEPENDENT_FIXTURE",
+      "source": "synthetic://prospective-benchmark-contract/AAA",
+      "independently_verified": true,
+      "quote_delayed": false,
+      "cost_model_verified": true
+    }
+  ]
+}

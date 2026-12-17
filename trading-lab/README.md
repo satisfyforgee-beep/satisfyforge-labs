@@ -176,6 +176,13 @@ may show matched-period arithmetic, but still keeps
 `alpha_claim_allowed=false`; it cannot establish statistical edge, deployment
 readiness or future profit.
 
+The checked-in
+`fixtures/prospective_benchmark_observation.synthetic.json` file is a fictional
+external-contract example for future capture tooling. Its provider and source
+values are deliberately prefixed `SYNTHETIC_` / `synthetic://`, and its test
+asserts those labels before exercising the gate. It is not a real quote, fill,
+benchmark result, profit observation or permission to submit an order.
+
 ## Important boundaries and roadmap
 
 1. No broker API keys in this public GitHub repository or test logs. Future
