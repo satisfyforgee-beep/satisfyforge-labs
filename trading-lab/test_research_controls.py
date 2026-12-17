@@ -1,6 +1,8 @@
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from research_controls import (
     audit_legacy_forward_qa, benchmark_coverage_report, compare_equity,
     journal_report,
@@ -389,6 +391,31 @@ class ResearchControlsTests(unittest.TestCase):
             "quote_delayed": False,
             "cost_model_verified": True,
         }
+
+    def test_synthetic_prospective_fixture_exercises_external_contract(self):
+        path = (
+            Path(__file__).with_name("fixtures")
+            / "prospective_benchmark_observation.synthetic.json"
+        )
+        fixture = json.loads(path.read_text())
+        self.assertIs(fixture["synthetic_fixture"], True)
+        self.assertIn("Fictional integration fixture", fixture["warning"])
+        self.assertTrue(all(
+            row["entry_provider"].startswith("SYNTHETIC_")
+            and row["exit_provider"].startswith("SYNTHETIC_")
+            for row in fixture["executions"]
+        ))
+        self.assertTrue(all(
+            row["provider"].startswith("SYNTHETIC_")
+            and row["source"].startswith("synthetic://")
+            for row in fixture["benchmark_marks"]
+        ))
+        report = benchmark_coverage_report(
+            fixture["executions"], fixture["benchmark_marks"])
+        self.assertEqual(report["status"], "BENCHMARK_COVERAGE_VERIFIED")
+        self.assertTrue(report["benchmark_comparison_allowed"])
+        self.assertFalse(report["alpha_claim_allowed"])
+        self.assertFalse(report["broker_submit_allowed"])
 
     def test_benchmark_coverage_allows_only_matched_independent_periods(self):
         report = benchmark_coverage_report(
