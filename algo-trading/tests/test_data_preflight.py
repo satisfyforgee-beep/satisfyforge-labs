@@ -44,7 +44,10 @@ class PreflightTests(unittest.TestCase):
                 return {"profile": {"id": "private-user", "account": [{"account_number": "hidden"}]}}
             if "paper-api.alpaca.markets" in request.full_url:
                 return {"id": "private-account", "status": "ACTIVE", "cash": "9999"}
-            return {"quotes": {"SOFI": {"bp": 12.01, "ap": 12.02, "t": "2026-10-27T14:15:00Z"}}}
+            return {"quotes": {"SOFI": {
+                "bp": 12.01, "ap": 12.02, "bs": 7, "as": 9,
+                "bx": "V", "ax": "V", "t": "2026-10-27T14:15:00Z",
+            }}}
 
         with mock.patch.dict(os.environ, {"TRADIER_SANDBOX_TOKEN": "private-token",
                                        "ALPACA_PAPER_KEY": "paper-key", "ALPACA_PAPER_SECRET": "paper-secret"}):

@@ -70,9 +70,12 @@ capture remains research data only and can never be promoted to fill evidence.
    `ALPACA_PAPER_KEY`, `ALPACA_PAPER_SECRET`.
 3. Query a current IEX minute without trading:
    `python3 cli.py --iex-latest SOFI AAL F`
-   An additional testable, read-only `zerocost_bot.alpaca.latest_equity_quotes`
-   helper retrieves timestamped IEX bid/ask quotes with provenance; it is not
-   a full-market scan and does not submit trades.
+   The testable, read-only `zerocost_bot.alpaca.latest_equity_quotes` helper
+   retains provider/feed, bid and ask, sizes, exchange codes, provider event
+   time, and local response-availability time. Missing provenance fails closed.
+   `prospective_quote_observation` additionally requires a fresh regular-session
+   quote and explicit fee/slippage assumptions. It records zero fills, never
+   authorizes broker submission, and is neither a full-market scan nor alpha.
 4. Test historical IEX minute bars (availability depends on account/feed):
    `python3 cli.py --alpaca-history SOFI --from-utc 2026-10-19T13:30:00Z --to-utc 2026-10-19T20:00:00Z --starting-cash 1000`
 
