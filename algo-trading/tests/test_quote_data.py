@@ -1,6 +1,6 @@
 import unittest
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 
 from zerocost_bot.alpaca import (
     latest_equity_quotes,
@@ -9,6 +9,20 @@ from zerocost_bot.alpaca import (
 
 
 AVAILABLE_AT = datetime(2026, 10, 27, 13, 40, 5, tzinfo=timezone.utc)
+
+
+def regular_session_evidence(*, open_at=None, close_at=None, holiday=False):
+    return {
+        "calendar": "NYSE",
+        "market_calendar_verified": True,
+        "trade_date_is_holiday": holiday,
+        "session_open": open_at or datetime(
+            2026, 10, 27, 13, 30, tzinfo=timezone.utc
+        ),
+        "session_close": close_at or datetime(
+            2026, 10, 27, 20, 0, tzinfo=timezone.utc
+        ),
+    }
 
 
 def complete_payload(timestamp="2026-10-27T13:40:00Z"):
@@ -140,6 +154,7 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            session_evidence=regular_session_evidence(),
         )
         self.assertEqual(result["status"], "PROVENANCE_COMPLETE")
         self.assertTrue(result["benchmark_capture_eligible"])
@@ -198,6 +213,7 @@ class QuoteDataTests(unittest.TestCase):
                     "session": "REGULAR",
                     "fee_bps": 10,
                     "slippage_bps": 5,
+                    "session_evidence": regular_session_evidence(),
                 }
                 args.update(overrides)
                 result = prospective_quote_observation(quote, **args)
@@ -209,6 +225,151 @@ class QuoteDataTests(unittest.TestCase):
                 self.assertFalse(result["broker_submit_allowed"])
                 self.assertFalse(result["alpha_claim_allowed"])
                 self.assertEqual(result["simulated_fill_count"], 0)
+
+    def test_nonfinite_freshness_symbol_and_timezone_fail_closed(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(max_age_seconds=value):
+                result = prospective_quote_observation(
+                    complete_quote(),
+                    session="REGULAR",
+                    fee_bps=10,
+                    slippage_bps=5,
+                    session_evidence=regular_session_evidence(),
+                    max_age_seconds=value,
+                )
+                self.assertIn(
+                    "INVALID_FRESHNESS_LIMIT", result["blockers"]
+                )
+                self.assertFalse(result["benchmark_capture_eligible"])
+
+        invalid_symbol = complete_quote()
+        invalid_symbol["symbol"] = "SOFI/USD"
+        result = prospective_quote_observation(
+            invalid_symbol,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            session_evidence=regular_session_evidence(),
+        )
+        self.assertIn("INVALID_SYMBOL", result["blockers"])
+
+        naive = complete_quote()
+        naive["asof"] = naive["asof"].replace(tzinfo=None)
+        result = prospective_quote_observation(
+            naive,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            session_evidence=regular_session_evidence(),
+        )
+        self.assertIn("INVALID_OBSERVATION_VALUES", result["blockers"])
+
+        class Offsetless(tzinfo):
+            def utcoffset(self, dt):
+                return None
+
+            def dst(self, dt):
+                return None
+
+        offsetless = complete_quote()
+        offsetless["available_at"] = offsetless["available_at"].replace(
+            tzinfo=Offsetless()
+        )
+        result = prospective_quote_observation(
+            offsetless,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            session_evidence=regular_session_evidence(),
+        )
+        self.assertIn("INVALID_OBSERVATION_VALUES", result["blockers"])
+
+    def test_calendar_evidence_blocks_weekend_holiday_and_early_close(self):
+        missing = prospective_quote_observation(
+            complete_quote(),
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+        )
+        self.assertIn("MARKET_SESSION_UNVERIFIED", missing["blockers"])
+
+        saturday_at = datetime(
+            2026, 12, 19, 15, 0, tzinfo=timezone.utc
+        )
+        saturday = complete_quote()
+        saturday["asof"] = saturday_at - timedelta(seconds=5)
+        saturday["available_at"] = saturday_at
+        saturday_result = prospective_quote_observation(
+            saturday,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            session_evidence=regular_session_evidence(
+                open_at=datetime(
+                    2026, 12, 19, 14, 30, tzinfo=timezone.utc
+                ),
+                close_at=datetime(
+                    2026, 12, 19, 21, 0, tzinfo=timezone.utc
+                ),
+            ),
+        )
+        self.assertIn(
+            "MARKET_SESSION_UNVERIFIED", saturday_result["blockers"]
+        )
+
+        holiday_at = datetime(
+            2026, 11, 26, 15, 0, tzinfo=timezone.utc
+        )
+        holiday = complete_quote()
+        holiday["asof"] = holiday_at - timedelta(seconds=5)
+        holiday["available_at"] = holiday_at
+        holiday_result = prospective_quote_observation(
+            holiday,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            session_evidence=regular_session_evidence(
+                open_at=datetime(
+                    2026, 11, 26, 14, 30, tzinfo=timezone.utc
+                ),
+                close_at=datetime(
+                    2026, 11, 26, 21, 0, tzinfo=timezone.utc
+                ),
+                holiday=True,
+            ),
+        )
+        self.assertIn("MARKET_HOLIDAY", holiday_result["blockers"])
+
+        after_close = datetime(
+            2026, 11, 27, 18, 0, 1, tzinfo=timezone.utc
+        )
+        early_close = complete_quote()
+        early_close["asof"] = after_close - timedelta(seconds=1)
+        early_close["available_at"] = after_close
+        early_close_result = prospective_quote_observation(
+            early_close,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            session_evidence=regular_session_evidence(
+                open_at=datetime(
+                    2026, 11, 27, 14, 30, tzinfo=timezone.utc
+                ),
+                close_at=datetime(
+                    2026, 11, 27, 18, 0, tzinfo=timezone.utc
+                ),
+            ),
+        )
+        self.assertIn(
+            "OUTSIDE_REGULAR_SESSION", early_close_result["blockers"]
+        )
+        for result in (
+            missing, saturday_result, holiday_result, early_close_result
+        ):
+            self.assertFalse(result["benchmark_capture_eligible"])
+            self.assertFalse(result["broker_submit_allowed"])
+            self.assertFalse(result["alpha_claim_allowed"])
+            self.assertEqual(result["simulated_fill_count"], 0)
 
 
 if __name__ == "__main__":
