@@ -4,12 +4,13 @@ Free IEX coverage is partial U.S. equity market data (not consolidated SIP).
 An Alpaca PAPER account is enough to obtain PAPER_API_KEY/PAPER_API_SECRET.
 """
 from __future__ import annotations
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import json
 import os
 import re
+from zoneinfo import ZoneInfo
 from .engine import Bar
 
 BASE = "https://data.alpaca.markets"
@@ -127,13 +128,15 @@ def latest_equity_quotes(symbols, api_key=None, api_secret=None,
 
 
 def prospective_quote_observation(quote, *, session, fee_bps,
-                                   slippage_bps, max_age_seconds=60):
+                                   slippage_bps, session_evidence=None,
+                                   max_age_seconds=60):
     """Gate one quote for future matched-period evidence, never a fill.
 
-    Only a regular-session, fresh, non-crossed Alpaca IEX quote with sizes,
-    exchange codes, provider event time, local availability time, and explicit
-    cost assumptions is eligible. Even an eligible observation cannot prove
-    alpha or authorize any paper/live order.
+    Only a fresh, non-crossed Alpaca IEX quote with sizes, exchange codes,
+    provider event time, local availability time, explicit costs, and verified
+    NYSE session evidence is eligible. A caller-provided REGULAR label is never
+    sufficient. Even an eligible observation cannot prove alpha or authorize
+    any paper/live order.
     """
     from decimal import Decimal, InvalidOperation
 
@@ -159,6 +162,9 @@ def prospective_quote_observation(quote, *, session, fee_bps,
     if not isinstance(quote, dict) or set(quote) != required:
         block("INVALID_QUOTE_SCHEMA")
         return result
+    if not isinstance(quote["symbol"], str) or not re.fullmatch(
+            r"[A-Z]{1,6}", quote["symbol"]):
+        block("INVALID_SYMBOL")
     if session not in {"REGULAR", "PREMARKET", "AFTER_HOURS", "CLOSED"}:
         block("INVALID_SESSION")
     elif session != "REGULAR":
@@ -169,7 +175,9 @@ def prospective_quote_observation(quote, *, session, fee_bps,
     if quote["delayed"] not in (False, 0):
         block("DELAYED_QUOTE")
     if not isinstance(max_age_seconds, (int, float)) \
-            or isinstance(max_age_seconds, bool) or max_age_seconds <= 0:
+            or isinstance(max_age_seconds, bool) \
+            or not float("-inf") < float(max_age_seconds) < float("inf") \
+            or max_age_seconds <= 0:
         block("INVALID_FRESHNESS_LIMIT")
         return result
     try:
@@ -185,14 +193,76 @@ def prospective_quote_observation(quote, *, session, fee_bps,
         quoted_at = quote["asof"]
         available_at = quote["available_at"]
         if not isinstance(quoted_at, datetime) or quoted_at.tzinfo is None \
+                or quoted_at.utcoffset() is None \
                 or not isinstance(available_at, datetime) \
-                or available_at.tzinfo is None:
+                or available_at.tzinfo is None \
+                or available_at.utcoffset() is None:
             raise ValueError("Timezone-aware timestamps required")
         quoted_at = quoted_at.astimezone(timezone.utc)
         available_at = available_at.astimezone(timezone.utc)
     except (InvalidOperation, TypeError, ValueError):
         block("INVALID_OBSERVATION_VALUES")
         return result
+    ny = ZoneInfo("America/New_York")
+    evidence_required = {
+        "calendar", "market_calendar_verified", "trade_date_is_holiday",
+        "session_open", "session_close",
+    }
+    if not isinstance(session_evidence, dict) \
+            or set(session_evidence) != evidence_required:
+        block("MARKET_SESSION_UNVERIFIED")
+        session_view = None
+    else:
+        session_open = session_evidence["session_open"]
+        session_close = session_evidence["session_close"]
+        if session_evidence["trade_date_is_holiday"] is True:
+            block("MARKET_HOLIDAY")
+        valid_times = (
+            isinstance(session_open, datetime)
+            and session_open.tzinfo is not None
+            and session_open.utcoffset() is not None
+            and isinstance(session_close, datetime)
+            and session_close.tzinfo is not None
+            and session_close.utcoffset() is not None
+        )
+        if valid_times:
+            open_ny = session_open.astimezone(ny)
+            close_ny = session_close.astimezone(ny)
+            same_trade_date = open_ny.date() == close_ny.date()
+            supported_hours = (
+                open_ny.timetz().replace(tzinfo=None) == time(9, 30)
+                and close_ny.timetz().replace(tzinfo=None)
+                in {time(13, 0), time(16, 0)}
+            )
+        else:
+            open_ny = close_ny = None
+            same_trade_date = supported_hours = False
+        verified = (
+            session_evidence["calendar"] == "NYSE"
+            and session_evidence["market_calendar_verified"] is True
+            and session_evidence["trade_date_is_holiday"] is False
+            and valid_times
+            and same_trade_date
+            and supported_hours
+            and open_ny.weekday() < 5
+            and session_open < session_close
+        )
+        if not verified:
+            block("MARKET_SESSION_UNVERIFIED")
+        if valid_times and not session_open <= available_at < session_close:
+            block("OUTSIDE_REGULAR_SESSION")
+        session_view = {
+            "calendar": session_evidence["calendar"],
+            "market_calendar_verified":
+                session_evidence["market_calendar_verified"],
+            "trade_date_is_holiday":
+                session_evidence["trade_date_is_holiday"],
+            "session_open": (session_open.astimezone(timezone.utc).isoformat()
+                             if valid_times else None),
+            "session_close": (session_close.astimezone(timezone.utc).isoformat()
+                              if valid_times else None),
+        }
+
     if min(bid, ask, bid_size, ask_size) <= 0 or bid > ask:
         block("INVALID_OR_CROSSED_QUOTE")
     if not all(
@@ -221,6 +291,7 @@ def prospective_quote_observation(quote, *, session, fee_bps,
         "quote_at": quoted_at.isoformat(),
         "available_at": available_at.isoformat(),
         "session": session,
+        "session_evidence": session_view,
         "fee_bps": str(fee),
         "slippage_bps": str(slip),
     }
