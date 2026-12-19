@@ -73,8 +73,10 @@ capture remains research data only and can never be promoted to fill evidence.
    The testable, read-only `zerocost_bot.alpaca.latest_equity_quotes` helper
    retains provider/feed, bid and ask, sizes, exchange codes, provider event
    time, and local response-availability time. Missing provenance fails closed.
-   `prospective_quote_observation` additionally requires a fresh regular-session
-   quote and explicit fee/slippage assumptions. It records zero fills, never
+   `prospective_quote_observation` additionally requires a fresh quote,
+   explicit fee/slippage assumptions, and verified NYSE open/close evidence.
+   A caller-supplied `REGULAR` label cannot make a weekend, holiday, or
+   post-early-close observation eligible. It records zero fills, never
    authorizes broker submission, and is neither a full-market scan nor alpha.
 4. Test historical IEX minute bars (availability depends on account/feed):
    `python3 cli.py --alpaca-history SOFI --from-utc 2026-10-19T13:30:00Z --to-utc 2026-10-19T20:00:00Z --starting-cash 1000`
