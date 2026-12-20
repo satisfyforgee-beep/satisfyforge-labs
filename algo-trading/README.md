@@ -72,7 +72,9 @@ capture remains research data only and can never be promoted to fill evidence.
    `python3 cli.py --iex-latest SOFI AAL F`
    The testable, read-only `zerocost_bot.alpaca.latest_equity_quotes` helper
    retains provider/feed, bid and ask, sizes, exchange codes, provider event
-   time, and local response-availability time. Missing provenance fails closed.
+   time, and local response-availability time. Missing provenance, requested
+   symbols, or unexpected response symbols fail closed instead of silently
+   producing a partial scan.
    `prospective_quote_observation` additionally requires a fresh quote,
    explicit fee/slippage assumptions, and verified NYSE open/close evidence.
    A caller-supplied `REGULAR` label cannot make a weekend, holiday, or
