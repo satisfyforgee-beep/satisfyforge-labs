@@ -82,6 +82,8 @@ def latest_equity_quotes(symbols, api_key=None, api_secret=None,
     quotes = payload.get("quotes", {})
     if not isinstance(quotes, dict):
         raise ValueError("Expected an Alpaca quote mapping")
+    if set(quotes) != set(names):
+        raise ValueError("Incomplete or unexpected IEX symbol coverage")
     output = []
     for symbol in names:
         row = quotes.get(symbol)
