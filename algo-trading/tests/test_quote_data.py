@@ -122,6 +122,41 @@ class QuoteDataTests(unittest.TestCase):
                 clock=lambda: AVAILABLE_AT,
             )
 
+    def test_missing_or_unexpected_symbol_coverage_fails_closed(self):
+        missing = complete_payload()
+        missing["quotes"] = {}
+        with self.assertRaisesRegex(ValueError, "symbol coverage"):
+            latest_equity_quotes(
+                ["SOFI"],
+                "test",
+                "test",
+                lambda request: missing,
+                clock=lambda: AVAILABLE_AT,
+            )
+
+        unexpected = complete_payload()
+        unexpected["quotes"]["AAPL"] = deepcopy(
+            unexpected["quotes"]["SOFI"]
+        )
+        with self.assertRaisesRegex(ValueError, "symbol coverage"):
+            latest_equity_quotes(
+                ["SOFI"],
+                "test",
+                "test",
+                lambda request: unexpected,
+                clock=lambda: AVAILABLE_AT,
+            )
+
+        partial = complete_payload()
+        with self.assertRaisesRegex(ValueError, "symbol coverage"):
+            latest_equity_quotes(
+                ["SOFI", "AAPL"],
+                "test",
+                "test",
+                lambda request: partial,
+                clock=lambda: AVAILABLE_AT,
+            )
+
     def test_iex_nanosecond_timestamp_is_supported_on_python_39(self):
         rows = latest_equity_quotes(
             ["SOFI"],
