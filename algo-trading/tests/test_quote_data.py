@@ -189,6 +189,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
             session_evidence=regular_session_evidence(),
         )
         self.assertEqual(result["status"], "PROVENANCE_COMPLETE")
@@ -248,6 +250,8 @@ class QuoteDataTests(unittest.TestCase):
                     "session": "REGULAR",
                     "fee_bps": 10,
                     "slippage_bps": 5,
+                    "max_spread_bps": 25,
+                    "min_displayed_notional": 100,
                     "session_evidence": regular_session_evidence(),
                 }
                 args.update(overrides)
@@ -261,6 +265,53 @@ class QuoteDataTests(unittest.TestCase):
                 self.assertFalse(result["alpha_claim_allowed"])
                 self.assertEqual(result["simulated_fill_count"], 0)
 
+    def test_spread_and_displayed_depth_fail_closed(self):
+        wide = complete_quote()
+        wide["ask"] = "14.80"
+        wide_result = prospective_quote_observation(
+            wide,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
+            session_evidence=regular_session_evidence(),
+        )
+        self.assertIn("SPREAD_TOO_WIDE", wide_result["blockers"])
+
+        thin = complete_quote()
+        thin["ask_size"] = "1"
+        thin_result = prospective_quote_observation(
+            thin,
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
+            session_evidence=regular_session_evidence(),
+        )
+        self.assertIn(
+            "INSUFFICIENT_DISPLAYED_DEPTH", thin_result["blockers"]
+        )
+
+        invalid_result = prospective_quote_observation(
+            complete_quote(),
+            session="REGULAR",
+            fee_bps=10,
+            slippage_bps=5,
+            max_spread_bps=-1,
+            min_displayed_notional=100,
+            session_evidence=regular_session_evidence(),
+        )
+        self.assertIn(
+            "INVALID_LIQUIDITY_ASSUMPTIONS",
+            invalid_result["blockers"],
+        )
+        for result in (wide_result, thin_result, invalid_result):
+            self.assertFalse(result["benchmark_capture_eligible"])
+            self.assertFalse(result["broker_submit_allowed"])
+            self.assertEqual(result["simulated_fill_count"], 0)
+
     def test_nonfinite_freshness_symbol_and_timezone_fail_closed(self):
         for value in (float("nan"), float("inf"), float("-inf")):
             with self.subTest(max_age_seconds=value):
@@ -269,6 +320,8 @@ class QuoteDataTests(unittest.TestCase):
                     session="REGULAR",
                     fee_bps=10,
                     slippage_bps=5,
+                    max_spread_bps=25,
+                    min_displayed_notional=100,
                     session_evidence=regular_session_evidence(),
                     max_age_seconds=value,
                 )
@@ -284,6 +337,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
             session_evidence=regular_session_evidence(),
         )
         self.assertIn("INVALID_SYMBOL", result["blockers"])
@@ -295,6 +350,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
             session_evidence=regular_session_evidence(),
         )
         self.assertIn("INVALID_OBSERVATION_VALUES", result["blockers"])
@@ -315,6 +372,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
             session_evidence=regular_session_evidence(),
         )
         self.assertIn("INVALID_OBSERVATION_VALUES", result["blockers"])
@@ -325,6 +384,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
         )
         self.assertIn("MARKET_SESSION_UNVERIFIED", missing["blockers"])
 
@@ -339,6 +400,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
             session_evidence=regular_session_evidence(
                 open_at=datetime(
                     2026, 12, 19, 14, 30, tzinfo=timezone.utc
@@ -363,6 +426,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
             session_evidence=regular_session_evidence(
                 open_at=datetime(
                     2026, 11, 26, 14, 30, tzinfo=timezone.utc
@@ -386,6 +451,8 @@ class QuoteDataTests(unittest.TestCase):
             session="REGULAR",
             fee_bps=10,
             slippage_bps=5,
+            max_spread_bps=25,
+            min_displayed_notional=100,
             session_evidence=regular_session_evidence(
                 open_at=datetime(
                     2026, 11, 27, 14, 30, tzinfo=timezone.utc

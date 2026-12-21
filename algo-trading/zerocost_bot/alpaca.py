@@ -130,7 +130,9 @@ def latest_equity_quotes(symbols, api_key=None, api_secret=None,
 
 
 def prospective_quote_observation(quote, *, session, fee_bps,
-                                   slippage_bps, session_evidence=None,
+                                   slippage_bps, max_spread_bps,
+                                   min_displayed_notional,
+                                   session_evidence=None,
                                    max_age_seconds=60):
     """Gate one quote for future matched-period evidence, never a fill.
 
@@ -189,8 +191,11 @@ def prospective_quote_observation(quote, *, session, fee_bps,
         )
         fee = Decimal(str(fee_bps))
         slip = Decimal(str(slippage_bps))
+        spread_limit = Decimal(str(max_spread_bps))
+        depth_limit = Decimal(str(min_displayed_notional))
         if not all(value.is_finite() for value in (
-                bid, ask, bid_size, ask_size, fee, slip)):
+                bid, ask, bid_size, ask_size, fee, slip,
+                spread_limit, depth_limit)):
             raise ValueError("Finite quote and cost values required")
         quoted_at = quote["asof"]
         available_at = quote["available_at"]
@@ -267,6 +272,19 @@ def prospective_quote_observation(quote, *, session, fee_bps,
 
     if min(bid, ask, bid_size, ask_size) <= 0 or bid > ask:
         block("INVALID_OR_CROSSED_QUOTE")
+        spread_bps = minimum_depth = None
+    else:
+        midpoint = (bid + ask) / Decimal("2")
+        spread_bps = (ask - bid) / midpoint * Decimal("10000")
+        minimum_depth = min(bid * bid_size, ask * ask_size)
+        if spread_limit <= 0 or spread_limit > Decimal("10000") \
+                or depth_limit <= 0:
+            block("INVALID_LIQUIDITY_ASSUMPTIONS")
+        else:
+            if spread_bps > spread_limit:
+                block("SPREAD_TOO_WIDE")
+            if minimum_depth < depth_limit:
+                block("INSUFFICIENT_DISPLAYED_DEPTH")
     if not all(
             isinstance(quote[field], str)
             and re.fullmatch(r"[A-Z0-9]{1,8}", quote[field])
@@ -296,6 +314,13 @@ def prospective_quote_observation(quote, *, session, fee_bps,
         "session_evidence": session_view,
         "fee_bps": str(fee),
         "slippage_bps": str(slip),
+        "spread_bps": (str(spread_bps)
+                       if spread_bps is not None else None),
+        "max_spread_bps": str(spread_limit),
+        "minimum_displayed_notional": (
+            str(minimum_depth) if minimum_depth is not None else None
+        ),
+        "min_displayed_notional": str(depth_limit),
     }
     if result["blockers"]:
         return result
