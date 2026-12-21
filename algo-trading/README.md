@@ -76,7 +76,9 @@ capture remains research data only and can never be promoted to fill evidence.
    symbols, or unexpected response symbols fail closed instead of silently
    producing a partial scan.
    `prospective_quote_observation` additionally requires a fresh quote,
-   explicit fee/slippage assumptions, and verified NYSE open/close evidence.
+   explicit fee/slippage assumptions, a maximum quoted-spread threshold, a
+   minimum displayed bid/ask notional threshold, and verified NYSE open/close
+   evidence. Wide or thin quotes fail closed before benchmark capture.
    A caller-supplied `REGULAR` label cannot make a weekend, holiday, or
    post-early-close observation eligible. It records zero fills, never
    authorizes broker submission, and is neither a full-market scan nor alpha.
