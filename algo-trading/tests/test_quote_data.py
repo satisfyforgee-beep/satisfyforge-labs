@@ -250,6 +250,8 @@ class QuoteDataTests(unittest.TestCase):
                     "session": "REGULAR",
                     "fee_bps": 10,
                     "slippage_bps": 5,
+                    "max_spread_bps": 25,
+                    "min_displayed_notional": 100,
                     "session_evidence": regular_session_evidence(),
                 }
                 args.update(overrides)
