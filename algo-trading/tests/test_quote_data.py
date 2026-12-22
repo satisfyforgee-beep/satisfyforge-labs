@@ -378,6 +378,34 @@ class QuoteDataTests(unittest.TestCase):
         )
         self.assertIn("INVALID_OBSERVATION_VALUES", result["blockers"])
 
+    def test_quote_event_and_arrival_must_belong_to_regular_session(self):
+        evidence = regular_session_evidence()
+        opening = evidence["session_open"]
+        # A fresh premarket quote arriving after the bell is not a
+        # regular-session benchmark observation.
+        for seconds, eligible in ((-1, False), (0, True), (1, True)):
+            with self.subTest(seconds_from_open=seconds):
+                quote = complete_quote()
+                quote["asof"] = opening + timedelta(seconds=seconds)
+                quote["available_at"] = opening + timedelta(seconds=2)
+                result = prospective_quote_observation(
+                    quote,
+                    session="REGULAR",
+                    fee_bps=10,
+                    slippage_bps=5,
+                    max_spread_bps=25,
+                    min_displayed_notional=100,
+                    session_evidence=evidence,
+                )
+                self.assertEqual(result["benchmark_capture_eligible"], eligible)
+                self.assertEqual(
+                    "QUOTE_OUTSIDE_REGULAR_SESSION" in result["blockers"],
+                    not eligible,
+                )
+                self.assertFalse(result["broker_submit_allowed"])
+                self.assertFalse(result["alpha_claim_allowed"])
+                self.assertEqual(result["simulated_fill_count"], 0)
+
     def test_calendar_evidence_blocks_weekend_holiday_and_early_close(self):
         missing = prospective_quote_observation(
             complete_quote(),
