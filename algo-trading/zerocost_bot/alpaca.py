@@ -258,6 +258,8 @@ def prospective_quote_observation(quote, *, session, fee_bps,
             block("MARKET_SESSION_UNVERIFIED")
         if valid_times and not session_open <= available_at < session_close:
             block("OUTSIDE_REGULAR_SESSION")
+        if valid_times and not session_open <= quoted_at < session_close:
+            block("QUOTE_OUTSIDE_REGULAR_SESSION")
         session_view = {
             "calendar": session_evidence["calendar"],
             "market_calendar_verified":
